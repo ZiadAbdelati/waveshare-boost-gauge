@@ -286,11 +286,15 @@ final class ViewModelTests: XCTestCase {
 
     func testThemesViewModelSetNeonPresetSendsSingleKeyPutWithoutColors() async throws {
         let transport = FakeTransport()
-        transport.responses["themes"] = FakeTransport.resp(200, Fixtures.themesObject)
+        var initial = Fixtures.themesObject
+        initial["neonPreset"] = 1
+        transport.responses["themes"] = FakeTransport.resp(200, initial)
         transport.responses["themes/config"] = FakeTransport.resp(200, Fixtures.themesObject)
         let vm = ThemesViewModel()
         vm.reset(transport: transport)
         await vm.load()
+        XCTAssertEqual(vm.neonPreset, 1)
+        vm.setNeonPreset(1) // Reselecting the current preset would reset custom colors.
         // Web parity: picking a preset applies IMMEDIATELY with a single-key
         // PUT — no colors block, no id (either would feed the firmware's
         // id+colors branch AFTER the preset and clobber the fresh palette).
@@ -301,6 +305,7 @@ final class ViewModelTests: XCTestCase {
         XCTAssertEqual(body["neonPreset"] as? Int, 2)
         XCTAssertNil(body["colors"])
         XCTAssertNil(body["id"])
+        XCTAssertEqual(transport.recordedBodies.count, 1)
         XCTAssertEqual(vm.neonPreset, 2)
     }
 
@@ -1076,7 +1081,74 @@ final class ViewModelTests: XCTestCase {
                      "FIXED: the switch actually succeeded, so the transient error is cleared")
     }
 
-    func testH4_STALE_LOAD_CLOBBERS_NEWER_SELECT() async throws {
+    func testFailedThemeLoadReleasesApplyAndAllowsReload() async {
+        let transport = FakeTransport()
+        let vm = ThemesViewModel()
+        vm.reset(transport: transport)
+        transport.responses["themes"] = FakeTransport.resp(503, [:])
+        await vm.load()
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertNotNil(vm.errorMessage)
+        transport.responses["themes"] = FakeTransport.resp(200, Fixtures.themesObject)
+        await vm.load()
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.activeThemeID, "dyno-cell")
+    }
+
+    func testMissingNeonReplyRequiresMatchingReadbackBeforeClearingDraft() async throws {
+        let transport = FakeTransport()
+        let vm = ThemesViewModel()
+        vm.reset(transport: transport)
+        transport.responses["themes"] = FakeTransport.resp(200, Fixtures.themesObjectActiveNeon)
+        await vm.resyncActiveTheme()
+        let neon = try XCTUnwrap(vm.themes.first(where: { $0.id == "neon" }))
+        let confirmed = try XCTUnwrap(vm.colorHex(for: neon, key: "boost"))
+        vm.setColor("#123456", for: "neon", key: "boost")
+        // No PUT response. The first readback still has the old color.
+        await vm.saveOptions(for: "neon")
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertEqual(vm.themeColorEdits["neon"]?["boost"], "#123456")
+        // Now a missing PUT echo is followed by a matching board snapshot.
+        vm.setColor(confirmed, for: "neon", key: "boost")
+        await vm.saveOptions(for: "neon")
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertNil(vm.themeColorEdits["neon"])
+        XCTAssertEqual(transport.recordedPaths, ["themes", "themes/config", "themes", "themes/config", "themes"])
+    }
+
+    func testNeonEditsSurviveEarlierReplyAndApplyOmitsConfirmedPreset() async throws {
+        let transport = HeldThemeWrites()
+        let vm = ThemesViewModel()
+        vm.reset(transport: transport)
+        transport.responses["themes"] = FakeTransport.resp(200, Fixtures.themesObjectActiveNeon)
+        await vm.resyncActiveTheme()
+        var writes = transport.writes.stream.makeAsyncIterator()
+        defer { transport.writes.continuation.finish() }
+        vm.setNeonLayout(2)
+        let first = await writes.next()
+        let marquee = try XCTUnwrap(first)
+        XCTAssertEqual(marquee.body["neonLayout"] as? Int, 2)
+        vm.setNeonLayout(1)
+        vm.setNeonLayout(0)
+        vm.setColor("#123456", for: "neon", key: "boost")
+        marquee.reply(layout: 2)
+        let second = await writes.next()
+        let tube = try XCTUnwrap(second)
+        XCTAssertEqual(tube.body["neonLayout"] as? Int, 0)
+        XCTAssertEqual(vm.neonLayout, 0)
+        XCTAssertEqual(vm.themeColorEdits["neon"]?["boost"], "#123456")
+        tube.reply(layout: 0)
+        let save = Task { await vm.saveOptions(for: "neon") }
+        let last = await writes.next()
+        let apply = try XCTUnwrap(last)
+        XCTAssertNil(apply.body["neonPreset"])
+        XCTAssertEqual(apply.body["colors"] as? [String: String], ["boost": "#123456"])
+        apply.reply(layout: 0)
+        await save.value
+        XCTAssertNil(vm.themeColorEdits["neon"])
+    }
+
+    func testH4_StaleLoadDoesNotClobberNewerSelect() async throws {
         // Real-device probe: `.task { load() }` fires a GET /themes that is
         // enqueued on the serialized BLE link ahead of the user's tap. The GET
         // captures the PRE-switch activeThemeId; when it finally lands, load()'s
@@ -1100,14 +1172,13 @@ final class ViewModelTests: XCTestCase {
         XCTAssertEqual(vm.activeThemeID, "neon", "select's echo applied — board and app briefly agree")
         XCTAssertNil(vm.errorMessage)
 
-        // The stale GET (captured before the PUT) returns dyno-cell; load()'s
-        // no-seq apply clobbers the newer selection.
+        // The stale GET (captured before the PUT) returns dyno-cell. Its
+        // response must not overwrite the newer activation.
         transport.release()
         await loadTask.value
-        XCTAssertEqual(vm.activeThemeID, "dyno-cell",
-                       "KNOWN-BUG DEMO: activationSeq protects select-vs-echo but NOT select-vs-load — a stale load() apply clobbers the newer select")
-        XCTAssertNil(vm.errorMessage,
-                     "KNOWN-BUG DEMO: and the clobber is silent — no error anywhere, board is actually on neon")
+        XCTAssertEqual(vm.activeThemeID, "neon",
+                       "a stale load response must not overwrite the newer selection")
+        XCTAssertNil(vm.errorMessage)
     }
 
     // MARK: - Helpers
@@ -1433,4 +1504,29 @@ enum Fixtures {
             ["tMs": 500, "psi": 2.5, "peakPsi": 3.0, "zone": "BOOST", "demo": false],
         ],
     ]
+}
+
+/// Let the test choose exactly when each simulated gauge reply arrives.
+private final class HeldThemeWrites: FakeTransport {
+    struct Write {
+        let body: [String: Any]
+        let completion: CheckedContinuation<Resp, Never>
+        func reply(layout: Int) {
+            var echo = Fixtures.themesObjectActiveNeon
+            echo["neonLayout"] = layout
+            completion.resume(returning: FakeTransport.resp(200, echo))
+        }
+    }
+    let writes = AsyncStream<Write>.makeStream()
+    override init() {
+        super.init()
+        let wire = writes.continuation
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { wire.finish() }
+    }
+
+    override func send(_ method: String, path: String, body: [String: Any]) async throws -> Resp {
+        await withCheckedContinuation { completion in
+            writes.continuation.yield(Write(body: body, completion: completion))
+        }
+    }
 }

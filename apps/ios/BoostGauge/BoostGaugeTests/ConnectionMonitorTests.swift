@@ -242,9 +242,10 @@ final class AppSessionTests: XCTestCase {
 
         // Attempt 2 reaches the connect gate.
         deadline = Date().addingTimeInterval(8)
-        while Date() < deadline && fake.connectCalls < 2 {
+        while Date() < deadline && !fake.isWaitingAtGate {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+        XCTAssertTrue(fake.isWaitingAtGate)
         XCTAssertEqual(fake.connectCalls, 2, "attempt 2 reached the gate")
 
         // The link is actually healthy while the loop still counts attempts.
@@ -413,9 +414,12 @@ final class FakeBleLinkTransport: BLELinkTransport {
     private let blockAt: Int?
     private var connectGate: CheckedContinuation<Void, Never>?
     private var linkCont: AsyncStream<Bool>.Continuation?
-    private(set) var connectCalls = 0
+    private var attempts = 0
+    var connectCalls: Int { queue.sync { attempts } }
+    var isWaitingAtGate: Bool { queue.sync { connectGate != nil } }
     private(set) var disconnectCalls = 0
-    private(set) var isConnected = false
+    private var connected = false
+    var isConnected: Bool { queue.sync { connected } }
 
     init(failsUntil: Int, blockAt: Int? = nil) {
         self.failsUntil = failsUntil
@@ -423,28 +427,31 @@ final class FakeBleLinkTransport: BLELinkTransport {
     }
 
     func connect(toSavedIdentifier identifier: UUID, name: String) async throws {
-        connectCalls += 1
-        if let blockAt, connectCalls == blockAt {
+        let attempt = queue.sync { attempts += 1; return attempts }
+        if attempt == blockAt {
             await withCheckedContinuation { (gate: CheckedContinuation<Void, Never>) in
-                self.connectGate = gate
+                queue.sync { self.connectGate = gate }
             }
-            self.connectGate = nil
         }
-        guard connectCalls > failsUntil else { throw TransportError.connectTimeout }
+        guard attempt > failsUntil else { throw TransportError.connectTimeout }
         queue.async {
-            self.isConnected = true
+            self.connected = true
             self.linkCont?.yield(true)
         }
     }
 
     func releaseBlockedConnect() {
-        queue.async { [weak self] in self?.connectGate?.resume() }
+        queue.sync {
+            let gate = connectGate
+            connectGate = nil
+            gate?.resume()
+        }
     }
 
     /// Marks the GATT session healthy without a connect — models a link that is
     /// actually up while the loop is still counting attempts.
     func reportHealthy() {
-        queue.async { self.isConnected = true }
+        queue.async { self.connected = true }
     }
 
     func readDeviceInfo() async throws -> BleDeviceInfo {
@@ -454,7 +461,7 @@ final class FakeBleLinkTransport: BLELinkTransport {
     func linkStateStream() -> AsyncStream<Bool> {
         AsyncStream { continuation in
             queue.async {
-                continuation.yield(self.isConnected)
+                continuation.yield(self.connected)
                 self.linkCont = continuation
             }
             continuation.onTermination = { [weak self] _ in
@@ -466,7 +473,7 @@ final class FakeBleLinkTransport: BLELinkTransport {
     /// Publishes the didDisconnect `false` the real transport would emit.
     func simulateLinkLoss() {
         queue.async {
-            self.isConnected = false
+            self.connected = false
             self.linkCont?.yield(false)
         }
     }
@@ -482,8 +489,8 @@ final class FakeBleLinkTransport: BLELinkTransport {
     func disconnect() {
         disconnectCalls += 1
         queue.async {
-            let wasConnected = self.isConnected
-            self.isConnected = false
+            let wasConnected = self.connected
+            self.connected = false
             if wasConnected { self.linkCont?.yield(false) }
         }
     }

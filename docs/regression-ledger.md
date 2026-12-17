@@ -1176,6 +1176,16 @@ City's, it is read at scene build, so a toggle lands through the scene rebuild a
 `/themes/config` PUT already performs. The sim panel gained a `dynoblack on|off`
 command and a Dyno Cell control so it can be eyeballed before flashing.
 
+On 2026-12-16, a simulator comparison showed that the 60%-opacity track
+darkened from `#101818` to `#101410` over the black face. In True Black mode,
+`paint_arc_background()` now preblends the track over the normal face using
+LVGL's RGB565 blend. LVGL still antialiases the edges against the actual face.
+At zero pressure, the top and right track samples measured `#101818` in both
+modes for psi, bar, and kPa. The normal frames were byte-identical to the
+previous build and True Black still produced a `#000000` face. The panel
+regression fails against the previous build on track color. These are
+simulator results.
+
 ## 2026-10-04 — the panel was serving a pre-build sim
 
 Reported as "was the sim not updated? it still appears the exact same". It was
@@ -2367,3 +2377,87 @@ items (rotated-panel insets and touch at 90/180/270, cadence under rotation, the
 write, the overlay's flick classification against a real CST9217 tap) and
 `tools/check_hardware_gates.py` on the dyno-cell face in demo mode. `v0.9.7` remains the last
 hardware-verified release.
+
+## 2026-12-14 — Android BLE discovery and first pairing
+
+A head unit showed an unfamiliar name in the app's Connection page with APP BLE
+on. The old scanner accepted the gauge service UUID, then displayed Android's
+cached device name even when it disagreed with the scan response. A fresh row
+with a different name therefore matched the service UUID. A saved row can
+outlive the scan and even a failed connection attempt.
+
+Android now matches the live service UUID or the exact local name in the scan
+record and labels matches BoostGauge. Keep broad scanning because the firmware
+sends the UUID and name in separate packets. A rescan can correct the label on
+a saved address. Settings also shows the last retry error and distinguishes a
+failed scan from a successful scan with no results.
+
+After an accepted `createBond()`, an immediate `BOND_NONE` could end the wait
+before pairing had begun. The app also tried to create another bond if one was
+in progress. The receiver now registers before sampling, waits for success or
+an actual transition back to unpaired, and cleans up on timeout or cancellation.
+The encrypted subscription check and single stale-key recovery still apply.
+
+Five new pairing cases failed against the original Android source at `7361480`
+and passed with the patch, including simulated Android 10 and 13 broadcasts.
+The Android suite passed 138/138 and the host suite passed 16/16. An Android
+11 emulator accepted the test APK over the shipped APK and showed the Location
+guidance after permission denial. No physical head unit or gauge was attached.
+Verify a fresh connection on the head unit,
+then disconnect and reconnect using the saved address. Check for encrypted
+Control traffic on the gauge before attributing the field failure to this race.
+
+## 2026-12-16 — Android head-unit Themes and companion appearance
+
+The user confirmed a successful connection with the pairing patch. On the
+Themes tab, each Neon edit then started its own request, set page-wide loading
+and accepted an entire response over newer edits. The automatic status poll
+also held the same BLE slot for the transport retry ladder on a lost reply.
+The APK's preview omitted default-valued options such as Tube (0), leaving
+the renderer on Segments or a previous selection. The initial canvas size
+could survive a resize, including when an inline error changed the preview area.
+
+- Keep automatic Neon writes sparse. Coalesce edits per field behind one
+  request. Reserve time for a confirming GET within the 10 s operation limit.
+  Keep unconfirmed changes for Apply. An unchanged preset must stay out of
+  Apply because firmware reapplies all preset colors when the key is present.
+- Limit the automatic status request to 3 s. The next poll retries. Keep
+  foreground request policy and the single BLE Control slot intact.
+- Draw the expanded editor's draft using the canonical renderer. Serialize
+  zero and false explicitly in preview snapshots only. Let the CSS viewport
+  set the canvas dimensions and redraw on resize. The Android 11 image's
+  WebView 83 threw on replaceChildren(), so use textContent and appendChild().
+- Align Themes and Logs with the other titles. Leave room for the longest
+  menu labels even with Tube selected. Both companion apps store a local
+  System, Light or Dark preference above the Settings menu.
+
+Four new view-model tests failed before the state changes and passed afterward.
+Android tests passed 145/145, including a dropped status notification followed
+by a successful foreground request in about 3 s using a simulated GATT stack.
+The host suite passed 16/16. An Android 11 emulator at 1920 × 720, 280 dpi
+with simulated BLE showed the three distinct Neon layouts, a centered cyan
+Big Digit face, aligned headers and persistent dark mode. The iOS simulator
+target built successfully. Actual BLE response times on the car head unit
+and iOS appearance on a device remain unmeasured.
+
+## 2026-12-16 — iOS BLE request ownership and Neon edits
+
+A successful Control request left a timer that could fail whichever request was
+pending when it fired. Match each deadline to the original pending object.
+The debug wire in `BleRequestFramerTests` captures the actual expiration
+closure and injects notifications through the production parser. It drops a
+status response, expires the timer of a completed request and sends an old
+response during a Tube write. Only the matching reply may finish the write.
+The fake reconnect test now waits for the continuation to be installed before
+releasing it. Concurrent GETs record their requests under one lock.
+
+Background status polls get one 3 s attempt. The editor allows one 6 s BLE
+write and a 4 s readback for a lost Neon reply. These bounds start when each
+request reaches the front of the queue. Keep the latest value per field while
+a write is pending. Apply sends edited colors and unconfirmed options only.
+The firmware reapplies the palette whenever it receives a preset, even if the
+index is unchanged. An expanded editor drives the preview while the checkmark
+tracks the board. A stale load must never reverse a later selection (H4).
+
+The Mac host suite runs `test_ios_ble.py` with Xcode. It uses a disposable iOS
+simulator. Radio discovery, pairing and real gauge timing still need hardware.

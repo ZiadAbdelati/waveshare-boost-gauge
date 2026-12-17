@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -99,6 +100,9 @@ fun ThemesScreen(container: AppContainer) {
         },
     )
     val state by viewModel.state.collectAsState()
+    // Opening an editor previews that face without changing the active checkmark.
+    var expandedId by remember(state.activeThemeId) { mutableStateOf<String?>(state.activeThemeId) }
+    val onExpand: (String) -> Unit = { id -> expandedId = if (expandedId == id) null else id }
 
     // Tab re-entry: the board is authoritative and may have moved while the
     // user was on another tab (other phone, web UI). The ViewModel survives
@@ -109,9 +113,9 @@ fun ThemesScreen(container: AppContainer) {
     LaunchedEffect(Unit) { viewModel.resyncActiveTheme() }
 
     if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-        LandscapeThemes(viewModel, state)
+        LandscapeThemes(viewModel, state, expandedId, onExpand)
     } else {
-        PortraitThemes(viewModel, state)
+        PortraitThemes(viewModel, state, expandedId, onExpand)
     }
 }
 
@@ -138,7 +142,12 @@ private fun ThemesHeader(onRefresh: () -> Unit) {
 }
 
 @Composable
-private fun PortraitThemes(viewModel: ThemesViewModel, state: ThemesViewModel.UiState) {
+private fun PortraitThemes(
+    viewModel: ThemesViewModel,
+    state: ThemesViewModel.UiState,
+    expandedId: String?,
+    onExpand: (String) -> Unit,
+) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
@@ -173,7 +182,7 @@ private fun PortraitThemes(viewModel: ThemesViewModel, state: ThemesViewModel.Ui
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                state.themes.firstOrNull { it.id == state.activeThemeId }?.let { active ->
+                state.themes.firstOrNull { it.id == (expandedId ?: state.activeThemeId) }?.let { active ->
                     item {
                         // The pod always keeps its laid-out size — while
                         // status/config load (or after a transport drop cleared
@@ -182,8 +191,8 @@ private fun PortraitThemes(viewModel: ThemesViewModel, state: ThemesViewModel.Ui
                         ThemePreviewPod(
                             status = state.status,
                             config = state.config,
-                            themes = state.payload,
-                            theme = active,
+                            themes = state.previewPayload(),
+                            theme = state.previewTheme(active),
                         )
                     }
                 }
@@ -200,6 +209,8 @@ private fun PortraitThemes(viewModel: ThemesViewModel, state: ThemesViewModel.Ui
                         activeThemeId = state.activeThemeId,
                         activatingId = state.activatingId,
                         onSelect = viewModel::activate,
+                        expandedId = expandedId,
+                        onExpand = onExpand,
                         viewModel = viewModel,
                         state = state,
                     )
@@ -215,9 +226,16 @@ private fun PortraitThemes(viewModel: ThemesViewModel, state: ThemesViewModel.Ui
  * shorter side so it never overflows the short landscape viewport.
  */
 @Composable
-private fun LandscapeThemes(viewModel: ThemesViewModel, state: ThemesViewModel.UiState) {
+private fun LandscapeThemes(
+    viewModel: ThemesViewModel,
+    state: ThemesViewModel.UiState,
+    expandedId: String?,
+    onExpand: (String) -> Unit,
+) {
     Column(modifier = Modifier.fillMaxSize()) {
-        ThemesHeader(onRefresh = viewModel::load)
+        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            ThemesHeader(onRefresh = viewModel::load)
+        }
         state.error?.let {
             Text(
                 text = it,
@@ -240,7 +258,7 @@ private fun LandscapeThemes(viewModel: ThemesViewModel, state: ThemesViewModel.U
                         .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    val active = state.themes.firstOrNull { it.id == state.activeThemeId }
+                    val active = state.themes.firstOrNull { it.id == (expandedId ?: state.activeThemeId) }
                     if (active != null) {
                         BoxWithConstraints(
                             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -254,8 +272,8 @@ private fun LandscapeThemes(viewModel: ThemesViewModel, state: ThemesViewModel.U
                                 ThemePreviewPod(
                                     status = state.status,
                                     config = state.config,
-                                    themes = state.payload,
-                                    theme = active,
+                                    themes = state.previewPayload(),
+                                    theme = state.previewTheme(active),
                                 )
                             }
                         }
@@ -279,6 +297,8 @@ private fun LandscapeThemes(viewModel: ThemesViewModel, state: ThemesViewModel.U
                                 activeThemeId = state.activeThemeId,
                                 activatingId = state.activatingId,
                                 onSelect = viewModel::activate,
+                                expandedId = expandedId,
+                                onExpand = onExpand,
                                 viewModel = viewModel,
                                 state = state,
                             )
@@ -359,10 +379,11 @@ private fun ThemeGroup(
     activeThemeId: String,
     activatingId: String?,
     onSelect: (String) -> Unit,
+    expandedId: String?,
+    onExpand: (String) -> Unit,
     viewModel: ThemesViewModel,
     state: ThemesViewModel.UiState,
 ) {
-    var expandedId by remember(activeThemeId) { mutableStateOf<String?>(activeThemeId.ifBlank { themes.firstOrNull()?.id }) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -374,9 +395,12 @@ private fun ThemeGroup(
                     theme = theme,
                     active = theme.id == activeThemeId,
                     activating = theme.id == activatingId,
-                    onClick = { onSelect(theme.id) },
+                    onClick = {
+                        if (theme.id == activeThemeId && expandedId != theme.id) onExpand(theme.id)
+                        else onSelect(theme.id)
+                    },
                     expanded = expandedId == theme.id,
-                    onExpand = { expandedId = if (expandedId == theme.id) null else theme.id },
+                    onExpand = { onExpand(theme.id) },
                     viewModel = viewModel,
                     state = state,
                 )
@@ -652,6 +676,14 @@ private fun ThemeOptionsEditor(
             shape = RoundedCornerShape(10.dp),
             enabled = !state.loading,
         ) {
+            if (theme.id == "neon" && state.syncingNeon) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Text("Apply ${theme.name} options")
         }
 
@@ -856,17 +888,18 @@ private fun DropdownPickerRow(
             onExpandedChange = { expanded = it },
         ) {
             Surface(
-                modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable),
+                modifier = Modifier.widthIn(min = 152.dp).menuAnchor(MenuAnchorType.PrimaryNotEditable),
                 shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
                         options.getOrElse(selectedIndex) { "" },
+                        maxLines = 1,
                         style = BoostSubheadline,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -874,14 +907,15 @@ private fun DropdownPickerRow(
                 }
             }
             ExposedDropdownMenu(
+                modifier = Modifier.widthIn(min = 152.dp),
                 expanded = expanded,
                 onDismissRequest = { expanded = false },
             ) {
                 options.forEachIndexed { index, option ->
                     DropdownMenuItem(
-                        text = { Text(option) },
+                        text = { Text(option, maxLines = 1) },
                         onClick = {
-                            onSelect(index)
+                            if (index != selectedIndex) onSelect(index)
                             expanded = false
                         },
                     )

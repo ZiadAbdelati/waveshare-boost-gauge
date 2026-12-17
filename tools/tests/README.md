@@ -28,7 +28,7 @@ The runner invokes the four pre-existing standalone harnesses as subprocesses
 (`test_mock_api.py`, `test_ble_sim.py`, `test_map_conversion.py`,
 `test_rtc_epoch.py`) and then the ledger tests under `tools/tests/`. Exit code
 is non-zero if anything fails. `--quick` skips the tests flagged slow in the
-registry — today `test_obd_ble_lifecycle.py`, which costs ~35 s because the OBD2
+registry. On macOS with Xcode, the full suite adds `test_ios_ble.py` (slow), which runs the iOS XCTest target on a temporary simulator. Install an iOS 17+ runtime first. Run it alone with `python3 tools/test_suite.py --filter ios_ble`. The other slow test is `test_obd_ble_lifecycle.py`, which costs ~35 s because the OBD2
 driver's own 10 s post-disconnect delay is part of the behaviour it exercises.
 
 ### tools/tests/ ledger tests

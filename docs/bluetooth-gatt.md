@@ -23,9 +23,9 @@ All characteristic UUIDs share the base `-0000-4000-8000-00000000b6a0`.
 
 | Characteristic | UUID | Properties | Security |
 |---|---|---|---|
-| Control | `b6a00001-0000-4000-8000-00000000b6a0` | Write (with response), Notify | **Encrypted** (LE Secure Connections) |
+| Control | `b6a00001-0000-4000-8000-00000000b6a0` | Write (with response), Notify | **Encrypted** |
 | Status | `b6a00002-0000-4000-8000-00000000b6a0` | Read | Plaintext |
-| Log | `b6a00003-0000-4000-8000-00000000b6a0` | Read (offset long-reads) | **Encrypted** (LE Secure Connections) |
+| Log | `b6a00003-0000-4000-8000-00000000b6a0` | Read (offset long-reads) | **Encrypted** |
 | Device info | `b6a00004-0000-4000-8000-00000000b6a0` | Read | Plaintext |
 
 ### Control
@@ -126,19 +126,19 @@ Read, plaintext:
 
 ## Pairing and security
 
-- **LE Secure Connections, "Just Works"** (no MITM, no passkey) — user
-  decision 2026-08-23. The link is still **encrypted** and **bonded**; the
-  only thing dropped is man-in-the-middle protection, traded for a
-  zero-interaction pairing UX (the panel-passkey overlay never won the
-  attention race against the phone's own dialog).
-- Pairing is triggered by the first access to an **encrypted**
-  characteristic (Control write or Log read). Reading Status or Device info
-  does not trigger pairing.
+- Firmware uses encrypted, bonded **LE legacy Just Works** pairing
+  (`sm_sc = 0`, `sm_mitm = 0`). There is no passkey or MITM protection.
+  Android may still ask the user to confirm pairing.
+- Android requests a bond before GATT setup. A successful `createBond()`
+  starts an asynchronous operation. An initial unpaired state can precede
+  the pairing prompt. Wait for completion before attempting stale-key recovery.
+  Control writes and Log reads require encryption. Status and Device info
+  reads can proceed without pairing.
 - The bond is persisted on both sides (`BT_NIMBLE_NVS_PERSIST`); after the
   first pairing, reconnects are silent. If the phone loses its bond (app
   reinstall) while the gauge keeps one, the gauge deletes its stale bond on
   `REPEAT_PAIRING`/failed encryption and re-pairs cleanly.
-- The service exists and advertises only while `appBle` is on.
+- `appBle` controls advertising. The service is registered when the shared BLE host starts.
 
 ## Advertising
 
@@ -276,7 +276,8 @@ and Android gates run sequentially, with the first runner fully terminated and
 about two seconds allowed for advertising to resume. The Android test uses
 test-only UI automation to accept the initial system pairing confirmation;
 later bonded runs reconnect silently. Android scans broadly and applies the
-BoostGauge name/service filter in the callback because controller-side UUID
+service UUID or exact `BoostGauge` local-name filter to the current scan record
+in the callback. Cached Android device names can be stale. Controller-side UUID
 filters missed the split legacy ADV/scan-response payload on the test tablet.
 Its BLE transport also normalizes the app's HTTP-style relative route names to
 the GATT contract's slash-prefixed paths.

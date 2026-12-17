@@ -5489,6 +5489,16 @@ static void paint_arc_background(lv_obj_t *canvas, const boost_theme_t *theme)
     arc.radius = ARC_DIAMETER / 2;
     arc.opa = LV_OPA_60;
     arc.rounded = true;
+    if (boost_theme_dyno_true_black()) {
+        /* Preserve the track's RGB565 color over the normal face. LVGL
+         * still antialiases the track edges against the black canvas. */
+        const uint16_t track565 = lv_color_16_16_mix(lv_color_to_u16(arc.color),
+                                                   lv_color_to_u16(c(theme->face)), arc.opa);
+        arc.color = lv_color_make((track565 >> 11) << 3,
+                                  ((track565 >> 5) & 0x3f) << 2,
+                                  (track565 & 0x1f) << 3);
+        arc.opa = LV_OPA_COVER;
+    }
     lv_draw_arc(&layer, &arc);
 
     compute_tick_psis();

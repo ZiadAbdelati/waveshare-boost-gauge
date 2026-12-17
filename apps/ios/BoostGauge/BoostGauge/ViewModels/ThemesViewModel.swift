@@ -50,16 +50,26 @@ final class ThemesViewModel: ObservableObject {
     private weak var transport: GaugeTransport?
     /// Shared session; the unit decoded from `/themes` is mirrored app-wide.
     weak var appSession: AppSession?
-    /// Monotonic activation sequence: bumped on every `select` request so a
-    /// slow, older PUT echo can never clobber `activeThemeID` with a theme the
-    /// user has already tapped away from (rapid taps over a serialized BLE
-    /// link return out of order).
-    private var activationSeq = 0
-    private var newestRequestSeq = 0
+    private var isFetching = false
+    private var connectionRevision = 0
+    private var writeRevision = 0
+    private var lastWrite: Task<Void, Never>?
+    private var neonDrain: Task<Void, Never>?
+    private var pendingNeon: [String: AnyHashable] = [:]
+    private var queuedNeon: Set<String> = []
 
     func reset(transport: GaugeTransport?) {
         assertMainThread()
         guard self.transport !== transport else { return }
+        connectionRevision += 1
+        isLoading = false
+        isFetching = false
+        lastWrite?.cancel()
+        neonDrain?.cancel()
+        lastWrite = nil
+        neonDrain = nil
+        pendingNeon = [:]
+        queuedNeon = []
         self.transport = transport
         themes = []
         activeThemeID = nil
@@ -70,28 +80,8 @@ final class ThemesViewModel: ObservableObject {
         serverColorBaselines = [:]
     }
 
-    /// Tab re-entry / reconnect: the board is authoritative. If its
-    /// activeThemeId moved (other phone, web UI), adopt list + id so the tab
-    /// never shows a stale active theme. Lightweight: one GET.
     func resyncActiveTheme() async {
-        guard let transport, !isLoading else { return }
-        // Prime from the persisted snapshot first: zero-latency correct state,
-        // then let the fetch correct it if the board moved again.
-        if let cached = Self.cachedThemeList() {
-            apply(cached)
-        }
-        do {
-            let response = try await transport.get("themes")
-            guard response.status == 200 else { return }
-            let list = try JSONDecoder().decode(ThemeList.self, from: response.body)
-            Self.cacheThemeList(list)
-            await MainActor.run { self.apply(list) }
-        } catch {
-            // A failed resync leaves the (possibly stale) cache applied —
-            // surface it; H1 proved the silent catch hid a frozen preview
-            // across restarts.
-            await MainActor.run { self.errorMessage = error.localizedDescription }
-        }
+        await fetch(includePreviewInputs: false)
     }
 
     // Last confirmed theme list, so tab re-entry renders instantly instead of
@@ -107,47 +97,68 @@ final class ThemesViewModel: ObservableObject {
     }
 
     func load() async {
-        // SwiftUI runs `.task { await vm.load() }` on a background executor, so
-        // the pre-await publishes must hop to the main thread themselves.
+        await fetch(includePreviewInputs: true)
+    }
+
+    private func fetch(includePreviewInputs: Bool) async {
+        guard !isFetching else { return }
         guard let transport else {
-            await MainActor.run { self.errorMessage = "No active transport — connect in Settings." }
+            errorMessage = "No active transport — connect in Settings."
             return
         }
-        await MainActor.run {
-            self.isLoading = true
-            self.errorMessage = nil
+        let connection = connectionRevision
+        let writes = writeRevision
+        let writeInProgress = lastWrite != nil
+        isFetching = true
+        defer {
+            if connection == connectionRevision {
+                isFetching = false
+                isLoading = false
+            }
         }
+        if configuration == nil, let cached = Self.cachedThemeList() {
+            apply(cached)
+        }
+        isLoading = themes.isEmpty
+
         do {
-            // Parallelize the independent GETs: the HTTP transport serves
-            // them concurrently; the BLE transport serializes them in its own
-            // queue either way, so this never regresses the link. `/state` is
-            // best-effort and feeds only the preview's Absolute-mode reference.
-            async let themesResp = transport.get("themes")
-            async let configResp = transport.get("config")
-            async let stateResp = transport.get("state")
-            let response = try await themesResp
+            async let themeResp = Self.get("themes", through: transport, timeout: 6)
+            async let configResp: Resp? = includePreviewInputs
+                ? try? Self.get("config", through: transport, timeout: 3) : nil
+            async let stateResp: Resp? = includePreviewInputs
+                ? try? Self.get("state", through: transport, timeout: 3) : nil
+            let response = try await themeResp
+            guard connection == connectionRevision, !Task.isCancelled else { return }
+            isLoading = false
             guard response.status == 200 else {
-                await MainActor.run { self.errorMessage = APIErrorText.from(response) }
+                errorMessage = APIErrorText.from(response)
                 return
             }
             let list = try JSONDecoder().decode(ThemeList.self, from: response.body)
-            let gaugeConfig = (try? await configResp).flatMap { try? $0.jsonObject() } ?? [:]
-            // /state.sensors.ambientKpa mirrored for the preview; a missing or
-            // non-positive read is left as-is (the renderer falls back to the
-            // standard atmosphere — the contract's single fallback path).
-            let ambientKpa = (try? await stateResp)
-                .flatMap { try? JSONDecoder().decode(GaugeState.self, from: $0.body) }
-                .flatMap { $0.sensors?.ambientKpa }
-            await MainActor.run {
-                self.apply(list)
-                self.gaugeConfiguration = gaugeConfig
-                self.ambientKpa = ambientKpa
-                self.errorMessage = nil
+            if writes == writeRevision, !writeInProgress {
+                apply(list)
+                if pendingNeon.isEmpty { errorMessage = nil }
+            }
+            let gaugeConfig = (await configResp).flatMap { try? $0.jsonObject() }
+            let ambient = (await stateResp)
+                .flatMap { try? JSONDecoder().decode(GaugeState.self, from: $0.body) }?
+                .sensors?.ambientKpa
+            guard connection == connectionRevision, !Task.isCancelled else { return }
+            if includePreviewInputs {
+                gaugeConfiguration = gaugeConfig ?? [:]
+                ambientKpa = ambient
             }
         } catch {
-            await MainActor.run { self.errorMessage = error.localizedDescription }
+            guard connection == connectionRevision, !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
         }
-        await MainActor.run { self.isLoading = false }
+    }
+
+    private static func get(_ path: String, through transport: GaugeTransport, timeout: TimeInterval) async throws -> Resp {
+        if let ble = transport as? BleTransport {
+            return try await ble.send("GET", path: path, body: [:], timeout: timeout, maxRetries: 0)
+        }
+        return try await transport.get(path)
     }
 
     func previewPayload(for theme: Theme) -> [String: Any] {
@@ -195,9 +206,9 @@ final class ThemesViewModel: ObservableObject {
     }
 
     func select(_ id: String) async {
-        activationSeq += 1
-        newestRequestSeq = activationSeq
-        await put("themes/active", body: ["id": id], activationSeq: activationSeq)
+        await enqueueWrite {
+            await self.put("themes/active", body: ["id": id], reconcileActivation: true)
+        }.value
     }
 
     func saveOptions(for themeID: String) async {
@@ -222,12 +233,17 @@ final class ThemesViewModel: ObservableObject {
                 "bigDigitTextColor": bigDigitTextColor,
             ]
         case "neon":
-            body = [
-                "neonLayout": neonLayout,
-                "neonFont": neonFont,
-                "neonPreset": neonPreset,
-                "neonMarqueeSpin": neonMarqueeSpin,
-            ]
+            let edits = themeColorEdits[themeID] ?? [:]
+            if edits.isEmpty, neonDrain != nil { return }
+            await enqueueWrite {
+                let fields = self.pendingNeon
+                guard !fields.isEmpty || !edits.isEmpty else { return }
+                var patch = fields.mapValues { $0.base }
+                patch["id"] = themeID
+                if !edits.isEmpty { patch["colors"] = edits }
+                await self.put("themes/config", body: patch, neonFields: fields, colorEdits: edits)
+            }.value
+            return
         default:
             return
         }
@@ -242,104 +258,158 @@ final class ThemesViewModel: ObservableObject {
             body["colors"] = edited
         }
         body["id"] = themeID
-        await put("themes/config", body: body)
+        let patch = body
+        await enqueueWrite {
+            await self.put("themes/config", body: patch, colorEdits: edited)
+        }.value
     }
 
     func resetColors(for themeID: String) async {
-        await put("themes/config", body: ["id": themeID, "reset": true])
+        let edits = themeColorEdits[themeID] ?? [:]
+        await enqueueWrite {
+            await self.put("themes/config", body: ["id": themeID, "reset": true], colorEdits: edits)
+        }.value
     }
 
-    /// Reset-button visibility for one theme's editor: true as soon as the
-    /// theme has UNSAVED local colour edits (`themeColorEdits`) OR the board
-    /// reports its committed palette as customized (`Theme.customized`).
-    /// Per-theme scoping: `themeColorEdits[themeID]` holds only that theme's
-    /// edits, so an unsaved Neon edit never lights a reset button inside the
-    /// Dyno Cell editor. The server flag alone is not enough — it only flips
-    /// once Apply writes the edited colors (the firmware compares COMMITTED
-    /// colors to the preset baseline), so the button must also key off local
-    /// state (bug 2026-09-09: "Reset to default colors" appeared only after
-    /// Apply). A failed reset PUT leaves the edits untouched — the echo-driven
-    /// `apply()` is the only thing that clears them, so user edits survive a
-    /// reset that never reached the board.
+    /// Both unsaved edits and committed customized colors can be reset.
     func showsResetColors(for themeID: String) -> Bool {
         if let edits = themeColorEdits[themeID], !edits.isEmpty { return true }
         return themes.first { $0.id == themeID }?.customized == true
     }
 
-    // MARK: - Neon immediate applies (web parity: one control = one single-key
-    // PUT, never a colors block — the firmware parses neonPreset first, then
-    // the id+colors branch, so a stale palette in the same body would clobber
-    // the fresh one; field bug 2026-09-09). Ranges mirror the firmware's
-    // themes_config_put validation: preset 0..3, layout 0..2, font 0..1.
+    // MARK: - Neon immediate applies
 
     func setNeonPreset(_ value: Int) {
-        guard (0...3).contains(value) else { return }
+        guard (0...3).contains(value), value != neonPreset else { return }
         neonPreset = value
-        Task { await put("themes/config", body: ["neonPreset": value]) }
+        queueNeonField("neonPreset", value: value)
     }
 
     func setNeonLayout(_ value: Int) {
         guard (0...2).contains(value) else { return }
         neonLayout = value
-        Task { await put("themes/config", body: ["neonLayout": value]) }
+        queueNeonField("neonLayout", value: value)
     }
 
     func setNeonFont(_ value: Int) {
         guard (0...1).contains(value) else { return }
         neonFont = value
-        Task { await put("themes/config", body: ["neonFont": value]) }
+        queueNeonField("neonFont", value: value)
     }
 
     func setNeonMarqueeSpin(_ value: Bool) {
         neonMarqueeSpin = value
-        Task { await put("themes/config", body: ["neonMarqueeSpin": value]) }
+        queueNeonField("neonMarqueeSpin", value: value)
     }
 
-    /// Shared PUT skeleton for the theme mutations: PUT, require 200, decode
-    /// the echoed ThemeList, and `apply` it on the main actor. Any failure —
-    /// missing transport, non-200 status, or decode/transport error — surfaces
-    /// via `errorMessage`. For activations (seq != nil) a lost echo is
-    /// ambiguous: the board may have applied the switch even though the
-    /// response vanished (H2), so reconcile with a GET before giving up.
-    private func put(_ path: String, body: [String: Any], activationSeq seq: Int? = nil) async {
-        guard let transport else { return }
-        do {
-            let response = try await transport.send("PUT", path: path, body: body)
-            guard response.status == 200 else {
-                await MainActor.run { self.errorMessage = APIErrorText.from(response) }
-                if seq != nil { await reconcileAfterLostEcho(requested: body["id"] as? String) }
-                return
+    private func queueNeonField(_ key: String, value: AnyHashable) {
+        pendingNeon[key] = value
+        queuedNeon.insert(key)
+        guard neonDrain == nil else { return }
+        neonDrain = enqueueWrite {
+            // Keep only the newest value per control queued during a round trip.
+            while !self.queuedNeon.isEmpty {
+                let fields = self.pendingNeon.filter { self.queuedNeon.contains($0.key) }
+                self.queuedNeon.removeAll()
+                await self.put("themes/config", body: fields.mapValues { $0.base }, neonFields: fields)
+                guard !Task.isCancelled else { return }
             }
-            let list = try JSONDecoder().decode(ThemeList.self, from: response.body)
-            await MainActor.run {
-                self.apply(list, activationSeq: seq)
-                self.errorMessage = nil
-            }
-        } catch {
-            await MainActor.run { self.errorMessage = error.localizedDescription }
-            if seq != nil { await reconcileAfterLostEcho(requested: body["id"] as? String) }
+            self.neonDrain = nil
         }
     }
 
-    /// Lost-echo recovery: the board may have applied the switch even though
-    /// the response was lost. GET the board's real state and adopt it; clear
-    /// the error only if the board actually took the requested theme
-    /// (switch succeeded despite the lost echo) — otherwise the failure
-    /// message stands while the UI still shows the board's authoritative
-    /// state, matching the Android reconcile contract.
+    @discardableResult
+    private func enqueueWrite(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = lastWrite
+        let connection = connectionRevision
+        writeRevision += 1
+        let revision = writeRevision
+        let task = Task {
+            await previous?.value
+            guard connection == connectionRevision else { return }
+            await operation()
+            guard connection == connectionRevision else { return }
+            if revision == writeRevision { lastWrite = nil }
+        }
+        lastWrite = task
+        return task
+    }
+
+    private func put(
+        _ path: String,
+        body: [String: Any],
+        reconcileActivation: Bool = false,
+        neonFields: [String: AnyHashable] = [:],
+        colorEdits: [String: String] = [:]
+    ) async {
+        guard let transport else { return }
+        let connection = connectionRevision
+        let id = body["id"] as? String
+        do {
+            let response = try await transport.send("PUT", path: path, body: body)
+            guard connection == connectionRevision else { return }
+            if response.status == 200 {
+                let list = try JSONDecoder().decode(ThemeList.self, from: response.body)
+                confirmWrite(list, id: id, neonFields: neonFields, colorEdits: colorEdits)
+                return
+            }
+            errorMessage = APIErrorText.from(response)
+        } catch {
+            guard connection == connectionRevision else { return }
+            errorMessage = error.localizedDescription
+            if (!neonFields.isEmpty || id == "neon" && !colorEdits.isEmpty),
+               let readback = try? await Self.get("themes", through: transport, timeout: 4),
+               connection == connectionRevision, readback.status == 200,
+               let list = try? JSONDecoder().decode(ThemeList.self, from: readback.body),
+               confirmsNeon(list, fields: neonFields, colors: colorEdits) {
+                confirmWrite(list, id: id, neonFields: neonFields, colorEdits: colorEdits)
+                return
+            }
+        }
+        if reconcileActivation {
+            await reconcileAfterLostEcho(requested: id)
+        }
+    }
+
+    private func confirmsNeon(_ list: ThemeList, fields: [String: AnyHashable], colors: [String: String]) -> Bool {
+        let board: [String: AnyHashable?] = [
+            "neonLayout": list.neonLayout.map(AnyHashable.init),
+            "neonFont": list.neonFont.map(AnyHashable.init),
+            "neonPreset": list.neonPreset.map(AnyHashable.init),
+            "neonMarqueeSpin": list.neonMarqueeSpin.map(AnyHashable.init),
+        ]
+        guard fields.allSatisfy({ board[$0.key].flatMap { $0 } == $0.value }) else { return false }
+        if colors.isEmpty { return true }
+        guard let theme = list.themes?.first(where: { $0.id == "neon" }) else { return false }
+        return colors.allSatisfy {
+            colorHexFromPayload(theme, key: $0.key)?.caseInsensitiveCompare($0.value) == .orderedSame
+        }
+    }
+
+    private func confirmWrite(
+        _ list: ThemeList, id: String?, neonFields: [String: AnyHashable], colorEdits: [String: String]
+    ) {
+        for (key, value) in neonFields where pendingNeon[key] == value {
+            pendingNeon.removeValue(forKey: key)
+            queuedNeon.remove(key)
+        }
+        if let id, let edits = themeColorEdits[id] {
+            let remaining = edits.filter { colorEdits[$0.key] != $0.value }
+            themeColorEdits[id] = remaining.isEmpty ? nil : remaining
+        }
+        apply(list)
+        if pendingNeon.isEmpty { errorMessage = nil }
+    }
+
     private func reconcileAfterLostEcho(requested: String?) async {
         guard let transport else { return }
+        let connection = connectionRevision
         do {
-            let response = try await transport.get("themes")
-            guard response.status == 200 else { return }
+            let response = try await Self.get("themes", through: transport, timeout: 4)
+            guard connection == connectionRevision, response.status == 200 else { return }
             let list = try JSONDecoder().decode(ThemeList.self, from: response.body)
-            Self.cacheThemeList(list)
-            await MainActor.run {
-                self.apply(list, activationSeq: newestRequestSeq)
-                if let requested, list.activeThemeId == requested {
-                    self.errorMessage = nil
-                }
-            }
+            apply(list)
+            if list.activeThemeId == requested, pendingNeon.isEmpty { errorMessage = nil }
         } catch { /* reconcile best-effort; the error message stands */ }
     }
 
@@ -357,8 +427,9 @@ final class ThemesViewModel: ObservableObject {
     static let paletteKeys = ["face", "track", "text", "muted", "vacuum", "boost", "overboost", "zero"]
     static let zoneKeys = ["vacuum", "boost", "overboost"]
 
-    private func apply(_ list: ThemeList, activationSeq seq: Int? = nil) {
+    private func apply(_ list: ThemeList) {
         assertMainThread()
+        Self.cacheThemeList(list)
         configuration = list
         themes = list.themes ?? themes
         if let unit = list.pressureUnit {
@@ -369,19 +440,7 @@ final class ThemesViewModel: ObservableObject {
             pressureAbsolute = absolute
             appSession?.applyPressureAbsolute(absolute)
         }
-        if let seq {
-            // Only the newest activation request may set `activeThemeID`: a
-            // slow older PUT echo (stale `seq`) must not re-apply a theme the
-            // user already tapped away from.
-            if seq >= newestRequestSeq {
-                activeThemeID = list.activeThemeId ?? activeThemeID
-            }
-        } else if activationSeq == newestRequestSeq {
-            // No-seq applies (load/resync) follow the same rule: once the user
-            // has tapped a selection, a slow in-flight list response must not
-            // clobber it (H4).
-            activeThemeID = list.activeThemeId ?? activeThemeID
-        }
+        activeThemeID = list.activeThemeId ?? activeThemeID
         if let value = list.arcGradient { arcGradient = value }
         if let value = list.hudGradient { hudGradient = value }
         if let value = list.hudTrueBlack { hudTrueBlack = value }
@@ -394,19 +453,13 @@ final class ThemesViewModel: ObservableObject {
         if let value = list.vaultVignette { vaultVignette = value }
         if let value = list.vaultNeedleRed { vaultNeedleRed = value }
         if let value = list.vaultNeedleTail { vaultNeedleTail = value }
-        if let value = list.neonLayout { neonLayout = value }
-        if let value = list.neonFont { neonFont = value }
-        if let value = list.neonPreset { neonPreset = value }
-        if let value = list.neonMarqueeSpin { neonMarqueeSpin = value }
-        // USER EDITS vs SERVER BASELINE: `themeColorEdits` holds only what the
-        // user changed since the last authoritative snapshot (saveOptions sends
-        // exactly these keys); `serverColorBaselines` holds the board's palette
-        // so previews/rows keep reading correct colors. Rebuild both wholesale
-        // — the board is authoritative and this is the point where unsaved
-        // edits converge onto it (same overwrite semantics as before).
-        themeColorEdits = [:]
+        if pendingNeon["neonLayout"] == nil, let value = list.neonLayout { neonLayout = value }
+        if pendingNeon["neonFont"] == nil, let value = list.neonFont { neonFont = value }
+        if pendingNeon["neonPreset"] == nil, let value = list.neonPreset { neonPreset = value }
+        if pendingNeon["neonMarqueeSpin"] == nil, let value = list.neonMarqueeSpin { neonMarqueeSpin = value }
+        guard let payloadThemes = list.themes else { return }
         serverColorBaselines = [:]
-        for theme in list.themes ?? [] {
+        for theme in payloadThemes {
             var colors: [String: String] = [:]
             for key in Self.paletteKeys {
                 if let value = colorHexFromPayload(theme, key: key) { colors[key] = value }

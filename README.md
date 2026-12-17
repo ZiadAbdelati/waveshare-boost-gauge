@@ -54,12 +54,29 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
   0x0 boost_gauge_merged.bin
 ```
 
-Newest prebuilt firmware (currently **v0.8.1**, ESP-IDF 5.5.1) is in [`release/`](release/) and on the [releases page](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/latest). See [`release/README.md`](release/README.md) for details.
+This branch prepares **v1.1.4** (ESP-IDF 5.5.1). The [releases page](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/latest) carries the latest public firmware. See [`release/README.md`](release/README.md) for the binaries and flashing options.
 
 ### Connect
 
 - With saved Wi-Fi: use the address printed to serial as `BOOST_WEB_IP=`.
 - Without saved Wi-Fi: join **`BoostGauge-XXXX`** / `boost1234`, then open `http://192.168.4.1/`.
+
+### Connect the Android app over Bluetooth
+
+1. Hold two fingers on the gauge until the QR code appears. Swipe left once and turn on **APP BLE**. **OBD BLE** controls the separate connection to the OBD adapter.
+2. Disconnect any other phone or tablet using the gauge. The gauge accepts one companion connection and stops advertising while that connection is active.
+3. Open **Settings → Connection → Scan for BoostGauge** in the app. Allow Location on Android 10–11 or Nearby devices on Android 12 and later. On Android 10–11, also check that system Location is on.
+4. Tap **Connect** beside **BoostGauge** and accept Android’s pairing prompt if it appears. The gauge has no pairing PIN.
+
+A **Saved gauge** can appear even when the gauge is out of range. If a previous attempt saved an unfamiliar name, tap **Disconnect** if shown, then **Forget** in the app and scan again. This clears the app’s remembered selection. If a retry fails, check the error under the connection status.
+
+### Companion app appearance
+
+Open **Settings → Appearance** and choose **System**, **Light**, or **Dark**. System follows the device and is the default. The app remembers this choice locally, even without a gauge connection. It leaves the physical gauge face and brightness unchanged.
+
+### Test the iOS BLE connection
+
+On a Mac with Xcode and an iOS simulator runtime, run `python3 tools/test_suite.py --filter ios_ble`. The [iOS tests](apps/ios/BoostGauge/README.md#ble-simulation) simulate a gauge and delayed BLE replies without a board. For a real phone over Bluetooth, the [Mac peripheral simulator](tools/ble_gauge_sim/README.md) advertises as BoostGauge.
 
 ## Build from source
 
@@ -83,7 +100,9 @@ Swipe vertically or use Settings:
 Dyno Cell -> Vault-Tec -> Night City -> Big Digit -> Neon -> Dyno Cell ...
 ```
 
-Zone colors, arc range, zero angle, and theme-specific settings such as Neon layout, preset, and font persist in NVS. Dyno Cell and Night City each offer a persisted **True black background** toggle that drives unused AMOLED pixels fully off.
+Zone colors, arc range, zero angle, and theme-specific settings such as Neon layout, preset, and font persist in NVS. Dyno Cell and Night City each offer a persisted **True black background** toggle that drives unused AMOLED pixels fully off. Dyno Cell keeps the same unlit track color in both modes.
+
+In the Android app, tap a theme name to activate it or its arrow to preview and edit it. The checkmark shows the active face. Neon layout, preset, font and spin changes sync automatically. The preview follows your edits while Bluetooth catches up. Use **Apply Neon options** to save edited zone colors or retry an unconfirmed change. Changing the preset resets the gauge’s zone colors to that preset.
 
 ## Project layout
 

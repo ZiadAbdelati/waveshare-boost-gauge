@@ -4,6 +4,7 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject var session: AppSession
     @StateObject private var vm = SettingsViewModel()
+    @AppStorage("appearance") private var appearance = "system"
 
     @State private var bleDevices: [BleDevice] = []
     @State private var isScanning = false
@@ -15,6 +16,15 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Appearance") {
+                    Picker("Appearance", selection: $appearance) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("appearancePicker")
+                }
                 Section {
                     NavigationLink(destination: connectionPage) {
                         Label("Connection", systemImage: "wave.3.right")

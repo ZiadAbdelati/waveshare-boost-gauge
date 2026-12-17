@@ -19,10 +19,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import com.boostgauge.app.data.api.ApiJson
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -218,50 +219,49 @@ class AndroidBondOperations(private val context: Context) : BondOperations {
     }.getOrDefault(false)
 
     override suspend fun awaitBondState(device: BluetoothDevice, target: Int, timeoutMs: Long) {
-        awaitBondUntil(device, timeoutMs) { it == target }
+        awaitBondUntil(device, timeoutMs) { state, _ -> state == target }
     }
 
     override suspend fun awaitBondSettled(device: BluetoothDevice, timeoutMs: Long) {
-        awaitBondUntil(device, timeoutMs) {
-            it == BluetoothDevice.BOND_BONDED || it == BluetoothDevice.BOND_NONE
+        // createBond() is asynchronous. The initial NONE snapshot can predate
+        // BONDING, so only a transition back to NONE represents failure.
+        awaitBondUntil(device, timeoutMs) { state, previous ->
+            state == BluetoothDevice.BOND_BONDED ||
+                (state == BluetoothDevice.BOND_NONE && previous == BluetoothDevice.BOND_BONDING)
         }
     }
 
-    private suspend fun awaitBondUntil(device: BluetoothDevice, timeoutMs: Long, done: (Int) -> Boolean) {
-        try {
-            withTimeout(timeoutMs) {
-                suspendCancellableCoroutine<Unit> { cont ->
-                    if (done(device.bondState)) {
-                        cont.resumeWith(Result.success(Unit))
-                        return@suspendCancellableCoroutine
-                    }
-                    val receiver = object : BroadcastReceiver() {
-                        override fun onReceive(context: Context, intent: Intent) {
-                            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
-                            val extra = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                            } else {
-                                @Suppress("DEPRECATION")
-                                intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                            }
-                            if (extra?.address != device.address) return
-                            val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, device.bondState)
-                            if (done(state)) {
-                                runCatching { context.unregisterReceiver(this) }
-                                cont.resumeWith(Result.success(Unit))
-                            }
-                        }
-                    }
-                    context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
-                    cont.invokeOnCancellation {
-                        runCatching { context.unregisterReceiver(receiver) }
-                    }
+    private suspend fun awaitBondUntil(
+        device: BluetoothDevice,
+        timeoutMs: Long,
+        done: (state: Int, previous: Int) -> Boolean,
+    ) {
+        val settled = CompletableDeferred<Unit>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                val extra = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                 }
+                if (extra?.address != device.address) return
+                val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                val previous = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                if (done(state, previous)) settled.complete(Unit)
             }
-        } catch (e: TimeoutCancellationException) {
-            // Never let a bond timeout masquerade as coroutine cancellation:
-            // the repository reconnect loop dies forever on CancellationException.
-            throw TransportException("bond state did not settle within ${timeoutMs} ms", e)
+        }
+        // Register before sampling so a fast completion cannot fall between
+        // the state check and registration. Both paths may see the same event.
+        context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        try {
+            if (done(device.bondState, BluetoothDevice.ERROR)) return
+            if (withTimeoutOrNull(timeoutMs) { settled.await() } == null) {
+                throw TransportException("bond state did not settle within ${timeoutMs} ms")
+            }
+        } finally {
+            context.unregisterReceiver(receiver)
         }
     }
 }
@@ -369,7 +369,7 @@ class BleTransport(
                 } else {
                     linkReady = false
                     _linkUp.value = false
-                    failAll("gauge disconnected")
+                    failAll("Gauge disconnected (GATT status ${event.status})")
                     // A dropped link is a ZOMBIE unless the client is torn down
                     // for good: disconnect() alone leaves the ACL up, so the
                     // board never restarts advertising and the next reconnect
@@ -569,7 +569,21 @@ class BleTransport(
         statusPollJob?.cancel()
         statusPollJob = scope.launch {
             while (isActive) {
-                if (linkReady) runCatching { get("state") }
+                if (linkReady) {
+                    // This background probe must not monopolize the serialized
+                    // Control channel when a notification is lost. The next
+                    // 1 Hz poll is its retry; foreground requests keep their
+                    // normal transport timeout and retry policy.
+                    withTimeoutOrNull(STATUS_POLL_REQUEST_TIMEOUT_MS) {
+                        try {
+                            get("state")
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // The next background poll retries this snapshot.
+                        }
+                    }
+                }
                 delay(STATUS_POLL_MS)
             }
         }
@@ -590,16 +604,11 @@ class BleTransport(
             PackageManager.PERMISSION_GRANTED
 
     private suspend fun attemptBond(device: BluetoothDevice) {
-        if (bondOps.bondState(device) == BluetoothDevice.BOND_BONDED) return
-        if (!hasBondPermission()) return
-        val created = bondOps.createBond(device)
-        if (created) {
-            try {
-                bondOps.awaitBondSettled(device, BOND_TIMEOUT_MS)
-            } catch (t: Throwable) {
-                // Best-effort bonding; an encrypted service may still reject reads/writes.
-                // The encrypted-link check after discovery owns the real gate.
-            }
+        if (!hasBondPermission()) throw TransportException("Bluetooth connect permission missing")
+        val state = bondOps.bondState(device)
+        if (state == BluetoothDevice.BOND_BONDED) return
+        if (state == BluetoothDevice.BOND_BONDING || bondOps.createBond(device)) {
+            bondOps.awaitBondSettled(device, BOND_TIMEOUT_MS)
         }
     }
 
@@ -616,6 +625,11 @@ class BleTransport(
         characteristic: BluetoothGattCharacteristic,
     ) {
         var recovered = false
+        // Some stacks initiate pairing themselves during GATT setup.
+        // Never remove keys while that new pairing is still in progress.
+        if (bondOps.bondState(device) == BluetoothDevice.BOND_BONDING) {
+            bondOps.awaitBondSettled(device, BOND_TIMEOUT_MS)
+        }
         if (!bondOps.isLinkEncrypted(device)) {
             recoverStaleBond(device)
             recovered = true
@@ -899,8 +913,18 @@ class BleTransport(
         private const val BOND_TIMEOUT_MS = 15_000L
         private const val BOND_NONE_TIMEOUT_MS = 5_000L
         private const val STATUS_POLL_MS = 1_000L
+        private const val STATUS_POLL_REQUEST_TIMEOUT_MS = 3_000L
         private val RETRY_DELAYS_MS = longArrayOf(0L, 200L, 800L, 1_500L, 2_500L)
     }
+}
+
+// The service is in the primary packet and the name in the scan response.
+// BluetoothDevice.name comes from Android's cache and can describe an old peer.
+internal fun gaugeScanResult(result: ScanResult): BleScanResult? {
+    val record = result.scanRecord ?: return null
+    val matchesService = record.serviceUuids?.any { it.uuid == GaugeGatt.service } == true
+    if (!matchesService && record.deviceName != "BoostGauge") return null
+    return BleScanResult(result.device.address, "BoostGauge")
 }
 
 @SuppressLint("MissingPermission")
@@ -918,15 +942,8 @@ class BleScanner(private val context: Context) {
             .build()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val device = result.device
-                val name = device.name
-                val matchesService = result.scanRecord?.serviceUuids
-                    ?.any { it.equals(ParcelUuid(GaugeGatt.service)) } == true
-                if (name == "BoostGauge" || matchesService) {
-                    if (results.none { it.address == device.address }) {
-                        results += BleScanResult(device.address, name ?: "BoostGauge")
-                    }
-                }
+                val gauge = gaugeScanResult(result) ?: return
+                if (results.none { it.address == gauge.address }) results += gauge
             }
 
             override fun onBatchScanResults(resultsList: List<ScanResult>) {

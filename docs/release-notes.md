@@ -5,6 +5,26 @@ The latest release notes also ship in `release/` (see `release/README.md`). Preb
 > Notes for v0.9.x live in `release/README.md` and `docs/regression-ledger.md`;
 > this file resumes at v1.0.0.
 
+## v1.1.4
+
+- **Android Bluetooth.** The in-app scanner now identifies BoostGauge using the
+  advertised service or the current scan response name. Head units get time to
+  complete pairing before the app decides the attempt failed.
+- **Android Themes.** Theme edits preview immediately and keep their latest
+  values during BLE writes. Neon menus fit longer names on one line, the
+  preview stays centered, and the Themes and Logs headers align with the
+  other pages.
+- **iOS Themes.** Bounded BLE requests and a readback after a lost reply keep
+  the editor responsive. A delayed response can no longer overwrite newer
+  edits. The preview follows the theme being edited.
+- **Both apps.** Settings → Appearance offers System, Light, and Dark.
+  The preference is stored on each device.
+- **Gauge firmware.** Dyno Cell keeps the original unlit track color when
+  True Black is on.
+
+Firmware and both apps use version 1.1.4. Android is build 15 and iOS is
+build 13. Physical verification of this firmware is pending.
+
 ## v1.1.3
 
 **The OBD2 BLE switch comes back when you turn it back on.**

@@ -48,6 +48,9 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,12 +61,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -72,6 +77,7 @@ import com.boostgauge.app.AppContainer
 import com.boostgauge.app.data.ConnectionStatus
 import com.boostgauge.app.data.api.Obd
 import com.boostgauge.app.data.settings.TransportSelection
+import com.boostgauge.app.data.settings.AppearanceMode
 import com.boostgauge.app.data.transport.BleScanResult
 import com.boostgauge.app.data.transport.BleScanner
 import com.boostgauge.app.ui.BoostCaption
@@ -86,6 +92,7 @@ import com.boostgauge.app.ui.PressureUnit
 import com.boostgauge.app.ui.Timezones
 import com.boostgauge.app.ui.components.CaptionText
 import com.boostgauge.app.ui.components.GroupedSection
+import com.boostgauge.app.ui.components.GroupedSectionHeader
 import com.boostgauge.app.ui.components.MetricRow
 import com.boostgauge.app.ui.components.Pill
 import com.boostgauge.app.ui.displayLabel
@@ -103,7 +110,7 @@ internal enum class SettingsPage(val title: String) {
 }
 
 @Composable
-fun SettingsScreen(container: AppContainer) {
+fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
     val app = LocalContext.current.applicationContext as Application
     val viewModel: SettingsViewModel = viewModel(
         factory = viewModelFactory {
@@ -127,6 +134,7 @@ fun SettingsScreen(container: AppContainer) {
     val selection by viewModel.transportSelection.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
     val status by viewModel.status.collectAsState()
+    val scope = rememberCoroutineScope()
     val fields = state.fields
     LaunchedEffect(Unit) { viewModel.refreshAll() }
     LaunchedEffect(connectionStatus) {
@@ -196,15 +204,22 @@ fun SettingsScreen(container: AppContainer) {
         when (page) {
             null -> {
                 item {
+                    AppearanceSection(appearance) { mode ->
+                        scope.launch { container.settingsStore.setAppearance(mode) }
+                    }
+                }
+                item {
                     SettingsMenu(onNavigate = { page = it })
                 }
             }
             SettingsPage.Connection -> item {
                 val reconnectAttempt by viewModel.reconnectAttempt.collectAsState()
+                val connectionError by viewModel.connectionError.collectAsState()
                 TransportSection(
                     selection = selection,
                     connectionStatus = connectionStatus,
                     reconnectAttempt = reconnectAttempt,
+                    connectionError = connectionError,
                     scanning = state.scanning,
                     scanCompleted = state.scanCompleted,
                     scannedDevices = state.scannedDevices,
@@ -386,10 +401,33 @@ private fun SettingsMenu(onNavigate: (SettingsPage) -> Unit) {
 }
 
 @Composable
+private fun AppearanceSection(selected: AppearanceMode, onSelect: (AppearanceMode) -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        GroupedSectionHeader("Appearance")
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            AppearanceMode.entries.forEachIndexed { index, mode ->
+                SegmentedButton(
+                    selected = selected == mode,
+                    onClick = { onSelect(mode) },
+                    shape = SegmentedButtonDefaults.itemShape(index, AppearanceMode.entries.size),
+                ) {
+                    Text(when (mode) {
+                        AppearanceMode.SYSTEM -> "System"
+                        AppearanceMode.LIGHT -> "Light"
+                        AppearanceMode.DARK -> "Dark"
+                    })
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TransportSection(
     selection: TransportSelection,
     connectionStatus: ConnectionStatus,
     reconnectAttempt: Int?,
+    connectionError: String?,
     scanning: Boolean,
     scanCompleted: Boolean,
     scannedDevices: List<BleScanResult>,
@@ -401,6 +439,8 @@ private fun TransportSection(
 ) {
     GroupedSection {
         val peerKnown = selection.bleAddress.isNotBlank()
+        val peerName = scannedDevices.firstOrNull { it.address.equals(selection.bleAddress, ignoreCase = true) }
+            ?.name ?: selection.bleName.ifBlank { "BoostGauge" }
         val statusColor = if (connectionStatus == ConnectionStatus.Connected) {
             BoostColors.success
         } else {
@@ -412,11 +452,19 @@ private fun TransportSection(
             color = statusColor,
             modifier = Modifier.padding(vertical = 4.dp),
         )
+        if (connectionStatus == ConnectionStatus.Reconnecting && connectionError != null) {
+            CaptionText("Last attempt failed · $connectionError")
+        }
+        if (!peerKnown) {
+            CaptionText("Hold two fingers on the gauge until the QR code appears. Swipe left and turn on APP BLE.")
+        }
+        var permissionDenied by rememberSaveable { mutableStateOf(false) }
         val context = LocalContext.current
         val permissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions(),
         ) { grants ->
-            if (grants.values.all { it }) onScan() else Unit
+            permissionDenied = grants.isEmpty() || !grants.values.all { it }
+            if (!permissionDenied) onScan()
         }
         Button(
             onClick = {
@@ -435,6 +483,7 @@ private fun TransportSection(
                 val missing = wanted.filter {
                     ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
                 }
+                permissionDenied = false
                 if (missing.isEmpty()) onScan() else permissionLauncher.launch(missing.toTypedArray())
             },
             enabled = !scanning,
@@ -444,6 +493,15 @@ private fun TransportSection(
                 CircularProgressIndicator(modifier = Modifier.padding(end = 8.dp), strokeWidth = 2.dp)
             }
             Text(if (scanning) "Scanning…" else "Scan for BoostGauge")
+        }
+        if (permissionDenied) {
+            CaptionText(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    "Allow Nearby devices in Android app settings to scan and connect."
+                } else {
+                    "Allow Location for BoostGauge and turn on Android Location to scan."
+                },
+            )
         }
         // Saved gauge row: shown whenever a peer is remembered AND the link is
         // not connected (incl. auto-reconnect + fresh launch). Hidden entirely
@@ -458,7 +516,7 @@ private fun TransportSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(selection.bleName.ifBlank { "BoostGauge" }, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
+                        Text(peerName, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             selection.bleAddress,
                             style = BoostCaption,
@@ -479,7 +537,7 @@ private fun TransportSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(selection.bleName.ifBlank { "BoostGauge" }, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
+                        Text(peerName, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             selection.bleAddress,
                             style = BoostCaption,
@@ -495,7 +553,7 @@ private fun TransportSection(
                         }
                     }
                 }
-                CaptionText("Saved gauge — reconnect to ${selection.bleName.ifBlank { "this gauge" }}")
+                CaptionText("Saved gauge — reconnect to $peerName")
             }
             SavedRowAction.Reconnecting -> {
                 Row(
@@ -504,7 +562,7 @@ private fun TransportSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(selection.bleName.ifBlank { "BoostGauge" }, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
+                        Text(peerName, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             selection.bleAddress,
                             style = BoostCaption,
@@ -519,7 +577,7 @@ private fun TransportSection(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                CaptionText("Saved gauge — ${selection.bleName.ifBlank { "this gauge" }}")
+                CaptionText("Saved gauge — $peerName")
             }
             null -> Unit
         }
@@ -533,9 +591,10 @@ private fun TransportSection(
         }
         // "No gauge found" is ONLY the empty result of a user-initiated scan —
         // never while a peer is remembered (it would contradict the saved row).
-        if (scanCompleted && !scanning && scannedDevices.isEmpty() && !peerKnown) {
+        if (scanCompleted && !scanning && !permissionDenied && scannedDevices.isEmpty() && !peerKnown) {
             Text(
-                text = "No gauge found. Make sure the gauge is advertising.",
+                text = "No gauge found. Disconnect any other phone or tablet using the gauge and scan again." +
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) " Check that Android Location is on." else "",
                 style = BoostFootnote,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 2.dp),

@@ -5,7 +5,7 @@ struct ThemesView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = ThemesViewModel()
-    @State private var expandedThemes: Set<String> = []
+    @State private var expandedThemeID: String?
     @State private var previewRearm = 0
 
     var body: some View {
@@ -25,9 +25,9 @@ struct ThemesView: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     List {
-                        if let activeTheme {
+                        if let previewTheme {
                             Section("Preview") {
-                                themePreview(activeTheme)
+                                themePreview(previewTheme)
                                     .listRowInsets(EdgeInsets())
                                     .listRowBackground(Color.clear)
                             }
@@ -51,30 +51,26 @@ struct ThemesView: View {
                     }
                 }
             }
-            .onAppear {
-                vm.appSession = session
-                vm.reset(transport: session.transport)
-                Task { await vm.resyncActiveTheme() }
-            }
             // Foreground revival: a suspended WebContent process froze the
             // preview overlay (H3); re-arm the mirror's rescue window when the
             // app becomes active again.
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { previewRearm += 1 }
             }
-            .onChange(of: session.transportID) { _, _ in
+            .task(id: session.transportID) {
+                vm.appSession = session
                 vm.reset(transport: session.transport)
-                Task { await vm.load() }
+                // Let the shared fetch finish if the tab disappears briefly.
+                await Task { await vm.load() }.value
             }
-            .task { await vm.load() }
         }
     }
 
     @ViewBuilder
     private var previewPane: some View {
-        if let activeTheme {
+        if let previewTheme {
             ScrollView {
-                themePreview(activeTheme)
+                themePreview(previewTheme)
                     .padding(.horizontal, 28)
                     .frame(maxWidth: .infinity)
             }
@@ -129,15 +125,21 @@ struct ThemesView: View {
         }
     }
 
-    private var activeTheme: Theme? {
-        vm.themes.first { $0.id == vm.activeThemeID } ?? vm.themes.first
+    private var previewTheme: Theme? {
+        vm.themes.first { $0.id == expandedThemeID }
+            ?? vm.themes.first { $0.id == vm.activeThemeID }
+            ?? vm.themes.first
     }
 
     private func expansionBinding(_ id: String) -> Binding<Bool> {
         Binding(
-            get: { expandedThemes.contains(id) },
+            get: { expandedThemeID == id },
             set: { expanded in
-                if expanded { expandedThemes.insert(id) } else { expandedThemes.remove(id) }
+                if expanded {
+                    expandedThemeID = id
+                } else if expandedThemeID == id {
+                    expandedThemeID = nil
+                }
             }
         )
     }
@@ -217,7 +219,7 @@ struct ThemesView: View {
             GroupBox("Zone colors") {
                 VStack(spacing: 12) {
                     ForEach(ThemesViewModel.zoneKeys, id: \.self) { key in
-                        if let hex = vm.colorHex(for: theme, key: key) {
+                        if vm.colorHex(for: theme, key: key) != nil {
                             ColorPicker(
                                 paletteLabel(key),
                                 selection: colorBinding(theme: theme, key: key),
@@ -261,11 +263,8 @@ struct ThemesView: View {
                     )
                 }
             case "neon":
-                // Web parity: every Neon control applies IMMEDIATELY with a
-                // single-key PUT (one control = one PUT, no colors block —
-                // a stale palette in the same body would overwrite the zones
-                // a fresh preset just repainted, field bug 2026-09-09). The
-                // published values stay the read side; the vm setters PUT.
+                // Neon controls update the preview immediately and queue
+                // only the changed fields for the gauge.
                 Picker("Layout", selection: Binding(
                     get: { vm.neonLayout },
                     set: { vm.setNeonLayout($0) }

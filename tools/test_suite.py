@@ -21,7 +21,7 @@ Usage:
     python3 tools/test_suite.py --filter gatt  # only tests whose name matches
     python3 tools/test_suite.py --quick        # skip slow-flagged tests
 
---quick exists to skip tests marked slow in the registry below. Today that is
+--quick exists to skip tests marked slow in the registry below. On a Mac with Xcode this includes the iOS BLE suite, plus
 `test_obd_ble_lifecycle.py` (it builds and drives the real firmware OBD2 BLE
 driver on a fake NimBLE host, and the driver's own 10 s post-disconnect delay is
 part of the behaviour under test, so it costs ~35 s); the slow benches in
@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +76,12 @@ def build_registry() -> list[TestSpec]:
     # driver's own 10 s post-disconnect delay is part of the behaviour under
     # test, so the run costs ~35 s. Skip it with --quick.
     slow = {"test_obd_ble_lifecycle.py"}
+    # XCTest drives the actual iOS request queue on a disposable simulator.
+    if sys.platform == "darwin" and shutil.which("xcodebuild") and subprocess.run(
+        ["xcrun", "--find", "simctl"], capture_output=True
+    ).returncode == 0:
+        new.append("test_ios_ble.py")
+        slow.add("test_ios_ble.py")
     specs = []
     for fname in existing:
         path = TOOLS / fname

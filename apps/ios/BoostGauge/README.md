@@ -42,6 +42,15 @@ xcodebuild test \
   -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO
 ```
 
+## BLE simulation
+
+From the repository root run `python3 tools/test_suite.py --filter ios_ble` on a Mac with Xcode 26 and an installed iOS 17+ simulator runtime. This also runs in the full host suite. The runner creates and deletes its own simulator and build directory.
+
+- The DEBUG wire in `BleRequestFramerTests` sends data through the production Control queue, request framing and notification parser. The test can expire an earlier timer and inject a late reply while another request is pending.
+- `ConnectionMonitorTests.swift` uses a fake link to exercise saved-peer reconnect and link loss. `ViewModelTests` holds theme replies while the editor changes.
+- Launch the Debug app with `-e2eSimBle` for interactive testing with the in-process gauge. This bypasses CoreBluetooth and the Control queue.
+- For over-the-air testing use [ble_gauge_sim](../../../tools/ble_gauge_sim/README.md) on a Mac with a physical phone. Confirm pairing, radio timing and board reboot recovery on a real gauge.
+
 ## E2E against the repo mock server
 
 ```sh

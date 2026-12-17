@@ -104,11 +104,12 @@ class FrameReader:
                     self.frames += 1
                     self.latest = (seq, w, h, rgba)
 
-    def wait_frame(self, after: int, timeout: float) -> tuple[int, int, int, bytes] | None:
+    def wait_frame(self, after: int, timeout: float, matching=None) -> tuple[int, int, int, bytes] | None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
-                if self.latest is not None and self.latest[0] > after:
+                if (self.latest is not None and self.latest[0] > after
+                        and (matching is None or matching(self.latest))):
                     return self.latest
             time.sleep(0.01)
         return None
@@ -681,29 +682,37 @@ def main() -> int:
         result.check(all(changed), "every unit change alters the rendered pixels",
                      f"unchanged at: {[u for u, c in zip(('bar', 'kPa', 'psi'), changed) if not c]}")
 
-        # Dyno Cell's true-black face is a per-theme option like the Vault
-        # needle or the neon preset, so the panel has to be able to reach it
-        # through the same stream - and the flag has to change pixels AND
-        # change them back, not latch.
-        proc.stdin.write(b"theme dyno-cell\n")
+        # Wait for the requested background to appear before sampling the
+        # track. A newer frame can still have been queued before the command.
+        def pixel(frame, x, y):
+            offset = (y * frame[1] + x) * 4
+            return frame[3][offset:offset + 3][::-1].hex()
+
+        track_points = ((233, 29), (437, 233))
+        proc.stdin.write(b"theme dyno-cell\ndemo off\npsi 0\ndynoblack off\n")
         proc.stdin.flush()
-        on_theme = reader.wait_frame(before[0] + 1, timeout=10.0)
-        result.check(on_theme is not None, "fresh frame after 'theme dyno-cell'",
-                     "no post-command frame")
-        if on_theme is None:
+        off = reader.wait_frame(before[0], timeout=10.0,
+                                matching=lambda frame: pixel(frame, 233, 70) == "080808")
+        result.check(off is not None, "fresh frame at zero psi with dynoblack off",
+                     "normal face pixel did not appear")
+        if off is None:
             return 1
-        before = on_theme
-        for state in ("on", "off"):
+        off_track = tuple(pixel(off, *xy) for xy in track_points)
+        result.check(off_track == ("101818", "101818"), "normal Dyno Cell track color",
+                     f"got {off_track}")
+        before = off
+        for state, face_color in (("on", "000000"), ("off", "080808")):
             proc.stdin.write(f"dynoblack {state}\n".encode())
             proc.stdin.flush()
-            nxt = reader.wait_frame(before[0] + 1, timeout=10.0)
-            result.check(nxt is not None, f"fresh frame after 'dynoblack {state}'",
-                         "no post-command frame")
+            nxt = reader.wait_frame(before[0], timeout=10.0,
+                                    matching=lambda frame: pixel(frame, 233, 70) == face_color)
+            result.check(nxt is not None, f"'dynoblack {state}' renders face #{face_color}",
+                         "requested face pixel did not appear")
             if nxt is None:
                 return 1
-            result.check(nxt[3] != before[3],
-                         f"'dynoblack {state}' alters the rendered face",
-                         "frame identical to the previous one")
+            track = tuple(pixel(nxt, *xy) for xy in track_points)
+            result.check(track == off_track, f"'dynoblack {state}' preserves the unlit track",
+                         f"expected {off_track}, got {track}")
             before = nxt
 
         result.check(reader.desyncs == 0,
