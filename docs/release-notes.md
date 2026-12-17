@@ -23,7 +23,8 @@ The latest release notes also ship in `release/` (see `release/README.md`). Preb
   True Black is on.
 
 Firmware and both apps use version 1.1.4. Android is build 15 and iOS is
-build 13. Physical verification of this firmware is pending.
+build 13. This release was verified on the host and in simulators. Physical
+gauge testing was waived for this release.
 
 ## v1.1.3
 

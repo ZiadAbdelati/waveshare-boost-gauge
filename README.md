@@ -54,7 +54,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
   0x0 boost_gauge_merged.bin
 ```
 
-This branch prepares **v1.1.4** (ESP-IDF 5.5.1). The [releases page](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/latest) carries the latest public firmware. See [`release/README.md`](release/README.md) for the binaries and flashing options.
+The latest prebuilt firmware is **v1.1.4** (ESP-IDF 5.5.1), available on the [releases page](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/latest). See [`release/README.md`](release/README.md) for the binaries and flashing options.
 
 ### Connect
 
