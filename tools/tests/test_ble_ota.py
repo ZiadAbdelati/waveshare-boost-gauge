@@ -15,7 +15,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         exe = Path(directory) / "test_ble_ota"
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-x", "c", "-",
-                        "-o", str(exe)], input=fixture.replace('#include "boost_ble_ota.c"', body),
+                        "-lz", "-o", str(exe)], input=fixture.replace('#include "boost_ble_ota.c"', body),
                        text=True, check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
 

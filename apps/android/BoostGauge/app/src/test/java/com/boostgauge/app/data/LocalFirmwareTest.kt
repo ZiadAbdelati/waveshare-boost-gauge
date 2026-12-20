@@ -25,6 +25,27 @@ class LocalFirmwareTest {
         return image
     }
 
+    @Test fun deltaBaseCacheUsesExactBytesAndFallsBackWhenUnavailable() {
+        val directory = java.nio.file.Files.createTempDirectory("boost-bases").toFile()
+        try {
+            val cache = FirmwareBaseCache(directory)
+            val image = validateLocalFirmware("gauge.bin", firmware("dev-custom")).image
+            val digest = image.digest.hexDigest()
+            assertNull(cache.resolve("dev-custom", digest) { _, _ -> throw java.io.IOException("offline") })
+            assertNull(cache.resolve("dev-custom", "00".repeat(32)) { _, _ -> image })
+            assertArrayEquals(image.bytes, cache.resolve("dev-custom", digest) { _, _ -> image }?.bytes)
+            assertArrayEquals(image.bytes, cache.resolve("dev-custom", digest) { _, _ -> error("cache miss") }?.bytes)
+            directory.resolve("$digest.bin").writeText("corrupt")
+            assertNull(cache.resolve("dev-custom", digest) { _, _ -> null })
+            repeat(6) {
+                cache.store(validateLocalFirmware("gauge.bin", firmware("1.0.$it")).image)
+            }
+            assertEquals(5, directory.listFiles()?.size)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun validatesLocalImageAndUsesWholeFileDigestForOta() {
         val image = firmware()
         val selection = readLocalFirmware("boost.BIN", ByteArrayInputStream(image))

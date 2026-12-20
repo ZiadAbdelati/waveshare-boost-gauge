@@ -132,14 +132,25 @@ final class FirmwareUpdater: ObservableObject {
         }
         message = "Preparing Bluetooth…"
         do {
-            let currentVersion = try await ble.readDeviceInfo().firmware
+            let current = try await ble.readDeviceInfo()
+            let currentVersion = current.firmware
             guard GaugeRelease.versionsMatch(currentVersion, candidate.installed),
                   session.transport as? BleTransport === ble else {
                 message = "The gauge firmware or connection changed. Confirm the update again."
                 await session.refreshBleInfo()
                 return
             }
-            let acknowledged = try await ble.installFirmware(candidate.image, began: {
+            let cache = FirmwareBaseCache.shared
+            let targetDigest = await cache.digest(of: candidate.image)
+            var base: FirmwareBase?
+            if let sourceDigest = current.firmwareCapabilities?.deltaDigest, await ble.supportsDeltaWrites {
+                base = await cache.resolve(version: currentVersion, digest: sourceDigest, excluding: targetDigest)
+            }
+            guard session.transport as? BleTransport === ble, session.lastPeerID() == peer else {
+                message = "The gauge connection changed. Confirm the update again."
+                return
+            }
+            let acknowledged = try await ble.installFirmware(candidate.image, base: base, began: {
                 guard self.busy else { return }
                 self.cancellable = ble
                 self.message = "Tap the gauge with two fingers within 15 seconds to authorize."
@@ -151,18 +162,27 @@ final class FirmwareUpdater: ObservableObject {
             }
             progress = nil
             message = "Checking for restart…"
-            // AppSession reconnects. Read device info from the restored link to the same gauge.
+            // The gauge waits one second after SUCCESS before restarting. Give
+            // normal disconnect handling a head start, then retire any stale link.
             let deadline = ContinuousClock.now + .seconds(45)
+            try await Task.sleep(for: .seconds(2))
+            session.reconnectAfterFirmwareUpdate(from: ble, peer: peer)
             while ContinuousClock.now < deadline {
                 try await Task.sleep(for: .seconds(1))
                 guard session.lastPeerID() == peer else { break }
                 guard session.connectionState == .connected,
                       let restored = session.transport as? BleTransport, restored !== ble,
-                      let version = try? await restored.readDeviceInfo().firmware, !version.isEmpty,
+                      let info = try? await restored.readDeviceInfo(), !info.firmware.isEmpty,
                       session.transport as? BleTransport === restored, session.lastPeerID() == peer else { continue }
+                let version = info.firmware
+                let runningDigest = info.firmwareCapabilities?.runningDigest
                 if !GaugeRelease.versionsMatch(version, candidate.version) {
                     message = "Gauge reported \(version) after reconnecting. Check the update."
-                } else if acknowledged || !GaugeRelease.versionsMatch(candidate.version, currentVersion) {
+                } else if let runningDigest, runningDigest != targetDigest {
+                    message = "Gauge reported a different firmware checksum after reconnecting. Check the update."
+                } else if acknowledged || !GaugeRelease.versionsMatch(candidate.version, currentVersion)
+                            || (runningDigest == targetDigest && current.firmwareCapabilities?.runningDigest.map { $0 != targetDigest } == true) {
+                    await cache.remember(candidate.image)
                     message = "Installed \(candidate.version)."
                 } else {
                     message = "Reinstall unconfirmed. The gauge reported the same version and the final acknowledgment was lost."

@@ -14,6 +14,12 @@ About also offers **Choose firmware file…** independently of GitHub. Both apps
 validate the selected application before offering installation, display its
 name, version and size, allow local reinstalls, and warn before downgrades
 or installs with unknown version order. GitHub stays newer-only.
+For either source, both phones check the running image digest against a
+five-image private cache, then optionally the corresponding GitHub release.
+An exact match enables phone-generated patches on supporting gauges.
+A cache or network miss leaves full installation available offline for
+local files. Identical reinstalls use the full image. Verify a reported
+post-reboot image digest before caching a confirmed install.
 See [the OTA protocol](../docs/bluetooth-gatt.md#firmware-update).
 
 At the top of each tab, Boost Gauge, Themes, Settings, Calibration and Logs
@@ -32,7 +38,7 @@ and appearance changes must leave those positions unchanged. The iOS check is
 | 5 | Clock & timezone | Timezone dropdown (curated list + Custom), one full-width primary button labelled exactly **"Sync timezone to gauge"**, and a secondary **"Force clock"** action behind a confirmation. The primary button POSTs `/time` with the phone epoch (a calibration attempt: the gauge's RTC stays the write authority and rejects a disagreement over 5 minutes with 409 `clock_rejected`) and, on that 409, retries the identical body without `epochMs` so the timezone still lands — the resulting message must say the zone was saved but the gauge's clock was rejected and name Force clock. Force clock is the explicit recovery path for a genuinely wrong RTC: it POSTs the same body with `force: true`, is never retried on 409, and is only offered behind a confirmation warning that it overwrites the gauge's clock and RTC. `timezoneOffsetMinutes` is the only field the firmware requires |
 | 6 | TPMS & OBD2 (merged page) | TPMS BLE link toggle (instant `PUT /themes/config tpmsBle`), lowPsi threshold, staleness (staleAfterMs; iOS picker auto-includes a saved custom value so the real state always shows), Save button, then the OBD link status: pill (`Scanning` / `Connecting to <name>` / `Connected` / `Idle` + lastError), peer rows (name + address) + **Forget** (clears `obd_peer` NVS). No scan trigger needed (gauge auto-scans when `tpmsBle` is on). Standalone TPMS page removed on both apps |
 | 8 | Wi-Fi | STA/AP status (mode, staConnected staSsid staIp rssi, apSsid apIp, saved list), **Scan networks** button → results (ssid rssi auth, tap to fill SSID), SSID + password fields + **Save** (`PUT /network` apsta), saved-network **Delete** (`DELETE /network`), **Reconnect** (`POST /network/reconnect`). All via BLE Control over the live link — no SoftAP join needed; STA stays usable alongside BLE. **Use-phone-network**: Android reads the phone SSID (`WifiManager`, needs FINE location runtime grant); iOS CANNOT read the SSID without the paid Access WiFi Information entitlement — the button explains this and points to the scan-list join. Both apps request permissions in-line from the tap |
-| 9 | About | Dedicated sub-page (not an inline footer): **App** `1.1.5 (15)` on iOS and `1.1.5 (17)` on Android, where the parenthesised number is the store build number (`CFBundleVersion` / `versionCode` — they are separate counters and are not required to match), bundle/package, **Gauge firmware** + API/device when connected, and source link. Both platforms use the same grouped-card spacing (`GroupedSection` 8 dp vertical padding, `HorizontalDivider` 0.08 α, `BoostMetric` / `BoostMetricValue`) |
+| 9 | About | Dedicated sub-page (not an inline footer): **App** `1.1.6 (16)` on iOS and `1.1.6 (18)` on Android, where the parenthesised number is the store build number (`CFBundleVersion` / `versionCode` — they are separate counters and are not required to match), bundle/package, **Gauge firmware** + API/device when connected, and source link. Both platforms use the same grouped-card spacing (`GroupedSection` 8 dp vertical padding, `HorizontalDivider` 0.08 α, `BoostMetric` / `BoostMetricValue`) |
 
 ## Connection state arbitration (2026-08-26)
 

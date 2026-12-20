@@ -39,7 +39,12 @@ and reply type is one byte. Write lengths include the opcode.
 | Write | Payload after opcode | Gauge action |
 |---|---|---|
 | 1 BEGIN | Image length, 32 raw SHA-256 bytes | Require a fresh two-finger tap within 15 s. Pause Wi-Fi and OBD, open inactive slot, ACK 0. |
-| 2 DATA | Absolute offset, firmware bytes | Require next exact offset. Write and ACK at each 8192-byte boundary and EOF. |
+| 2 DATA | Offset, payload | Require next exact offset. V1 writes raw data and ACKs each 8192-byte boundary and EOF. V2 uses this opcode only for nonterminal fragments. |
+| 5 BEGIN_V2 | Same as BEGIN | Use the same consent and inactive slot checks, then accept independent encoded blocks. |
+| 6 DEFLATE_LAST | Offset, payload | Complete a v2 raw DEFLATE block. |
+| 7 RAW_LAST | Offset, payload | Complete a v2 uncompressed block. |
+| 8 BEGIN_DELTA | BEGIN_V2 payload followed by 32 raw source SHA-256 bytes | Require an exact running image match before consent. |
+| 9 DELTA_LAST | Offset, payload | Complete an encoded difference block in a delta session. |
 | 3 END | Empty | Require EOF and matching SHA-256. Validate with ESP-IDF, select slot, report success and restart. |
 | 4 ABORT | Empty | Cancel before commit and restore radios. |
 
@@ -51,6 +56,62 @@ Wait up to 30 s for initial approval and 20 s per subsequent reply. The
 gauge aborts on disconnect, malformed data, queue overflow or 30 s idle.
 Retry from byte zero. After END, verify the running version after reconnection
 before reporting installation. Keep normal Control polling suspended during OTA.
+
+#### Negotiated compression and pipelining
+
+Read Device info on the current connection before installing. Only select
+BEGIN_V2 when numeric `ota` equals 2 and the effective characteristic write
+capacity is at least 137 bytes. Otherwise send BEGIN. Old apps can still
+use BEGIN. The transfer mode stays fixed until completion or abort.
+
+Use independent 8192-byte original blocks, shortening only the final block.
+Encode each as RFC 1951 DEFLATE without a wrapper or dictionary. Send raw
+if compression would not shorten it. Use full-size writes except at block
+end. Each offset is the uncompressed block base plus bytes already sent
+within that encoded block. Use 6 or 7 instead of 2 for the final fragment
+of each block, including single-fragment blocks. Require exact input
+consumption and decoded length. The length, digest, ACKs, and progress all
+refer to the original image.
+
+An intermediate v2 ACK grants credit for one more block after decoding,
+before flash completes. At 132 payload bytes per write a raw block needs
+at most 63 entries in the 64-packet queue. EOF is acknowledged only after
+the final write succeeds. An error invalidates all outstanding credit.
+END still requires whole-image SHA-256 and ESP-IDF validation before boot
+selection. Only SUCCESS indicates commit.
+
+After consent the gauge requests a 15 ms interval, zero latency, 251-byte
+data length and 2M PHY. Capture GAP update events and the serial `ble_ota`
+summary on a real device. Flash time includes hashing and sector erasure
+and may overlap reception. Compare the same image, phone and distance in
+both modes. Run `python3 tools/bench_ble_ota.py PATH_TO_BIN` for an offline
+byte and packet count estimate using host zlib.
+
+#### Phone-generated deltas
+
+A delta session requires v2, numeric `delta: 1`, and a fresh `sha256` from
+the same gauge. The driver hashes the exact running application length
+including the ESP validation trailer and excluding unused slot bytes. It
+caches that identity until reboot. Failure to identify the source leaves
+v2 available. The phone rechecks the identity before sending BEGIN_DELTA.
+The gauge independently checks the source field before opening the writer.
+
+Partition the **target** at the same 8192-byte boundaries as v2. For each
+block the phone may find a matching region at a different offset in the
+source. XOR the target with that equal-length source region and compress
+the mask as an independent raw DEFLATE stream. Prefix the stream with the
+four-byte little-endian source offset. Use the result only if the entire
+encoded block is smaller than the best full representation. Send it using
+DATA fragments followed by DELTA_LAST. Fragment offsets count the prefix
+as part of the encoded block. The source offset appears only once.
+DEFLATE_LAST and RAW_LAST remain valid within the same transfer.
+
+Inflate exactly one target block of mask bytes. Reject trailing input,
+references beyond the actual running image, and delta fragments outside
+a delta session. XOR the mask with the running partition bytes and pass
+the result to the ordinary inactive-slot writer. All credits, validation,
+cancellation and reboot rules remain those of v2. Never retry a failed
+commit automatically. Determine compatibility before transfer.
 
 ### Control
 
@@ -140,11 +201,15 @@ one-hour export.
 Read, plaintext:
 
 ```json
-{"name": "BoostGauge", "fw": "<firmwareVersion>", "api": 1}
+{"name": "BoostGauge", "fw": "<firmwareVersion>", "api": 1, "ota": 2}
 ```
 
 - `name` — fixed string `BoostGauge`.
 - `fw` — the same value as `/api/v1/state.firmwareVersion`.
+- `delta` and `sha256` — optional numeric patch version 1 and 64 lowercase
+  hex digits of the whole running file. The hash is public metadata.
+  NimBLE slices the complete Device info snapshot at each ATT read offset.
+- `ota` — optional compressed transfer capability. Its absence leaves characteristic-based detection of legacy OTA unchanged.
 - `api` — contract version of this document. Bumped only on breaking changes;
   an app that sees an unsupported `api` MUST fail loudly rather than guess.
 

@@ -1,6 +1,7 @@
 package com.boostgauge.app
 
 import android.content.Context
+import com.boostgauge.app.data.FirmwareBaseCache
 import com.boostgauge.app.data.GaugeRepository
 import com.boostgauge.app.data.api.GaugeApi
 import com.boostgauge.app.data.settings.SettingsStore
@@ -10,6 +11,7 @@ import com.boostgauge.app.ui.PressureUnitState
 
 /** Manual dependency container; one active transport at a time. */
 class AppContainer(appContext: Context) {
+    internal val firmwareBaseCache = FirmwareBaseCache(appContext.cacheDir.resolve("ota-bases"))
     val settingsStore = SettingsStore(appContext)
     val transportController = TransportController(appContext, settingsStore)
     val api = GaugeApi { transportController.current() }

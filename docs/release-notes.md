@@ -5,6 +5,10 @@ The latest release notes also ship in `release/` (see `release/README.md`). Preb
 > Notes for v0.9.x live in `release/README.md` and `docs/regression-ledger.md`;
 > this file resumes at v1.0.0.
 
+## v1.1.6
+
+BLE updates now support compressed and pipelined full transfers and phone-generated deltas on compatible gauges. iOS can recover a stale connection after OTA. The Neon readout color matches its ATMO label. Android build 18 and iOS build 16 accompany this release. Physical hardware testing was waived.
+
 ## v1.1.5
 
 **One Wi-Fi or USB update is required.** If your gauge runs v1.1.4 or earlier, install this release using `boost_gauge.bin` through the web dashboard or flash over USB. Once v1.1.5 is running, you can reinstall it over Bluetooth with the updated companion app.

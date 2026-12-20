@@ -54,7 +54,7 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 `
   0x0 boost_gauge_merged.bin
 ```
 
-The latest prebuilt firmware is **v1.1.5** (ESP-IDF 5.5.1), available on the [releases page](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/latest). See [`release/README.md`](release/README.md) for the binaries and flashing options.
+The latest prebuilt firmware is **v1.1.6** (ESP-IDF 5.5.1), available on the [releases page](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/latest). See [`release/README.md`](release/README.md) for the binaries and flashing options.
 
 ### Connect
 
@@ -76,15 +76,21 @@ Tap the sun or moon at the top right of **Settings** to switch between light and
 
 ### Update the gauge from iOS or Android
 
-Gauges on v1.1.4 or earlier need one Wi-Fi or USB installation of v1.1.5. After that, the app can install firmware over Bluetooth from GitHub or a local file.
+Gauges on v1.1.4 or earlier need one Wi-Fi or USB installation of a BLE-capable release (v1.1.5 or later). After that, the app can install firmware over Bluetooth from GitHub or a local file.
 
 1. Park with stable power, connect the companion app over Bluetooth and open **Settings → About**. Choose the firmware source.
    - **Check for updates** fetches a newer release from GitHub using the phone’s internet connection.
-   - **Choose firmware file…** opens the native file picker. Select a trusted `.bin` already on the phone for offline use. To test Bluetooth with the current version, select [boost_gauge.bin](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/download/v1.1.5/boost_gauge.bin) on a gauge running v1.1.5. Review the filename, embedded version and size. A downgrade can remove Bluetooth updates.
+   - **Choose firmware file…** opens the native file picker. Select a trusted `.bin` already on the phone for offline use. To test Bluetooth with the current version, select [boost_gauge.bin](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/download/v1.1.6/boost_gauge.bin) on a gauge running v1.1.6. Review the filename, embedded version and size. A downgrade can remove Bluetooth updates.
 2. Choose **Install via Bluetooth**. When prompted, tap the gauge with two fingers and release within one second. You have 15 seconds to approve. Holding both fingers for 2.2 seconds opens the normal settings overlay instead.
-3. Keep the app open and gauge powered until it restarts. The gauge pauses Wi-Fi and OBD during transfer. Reconnect and check the reported firmware version in About if verification does not complete automatically.
+3. Keep the app open and gauge powered until it restarts. The gauge pauses Wi-Fi and OBD during transfer. If verification stalls after the gauge restarts, reconnect to the saved gauge and check its firmware in About before retrying. On iOS build 15 you may need to close and reopen the app.
 
-If interrupted before validation, retry from the beginning. The previous app stays bootable. For local images the phone checks the ESP32-S3 target, application descriptor, segment boundaries, size, checksum and embedded SHA-256. The GitHub path checks the release checksum. Firmware signing is disabled, so only install files from a trusted source. A matching version after a reinstall cannot distinguish two different builds with the same version.
+When both the phone and the running gauge support compressed BLE updates, the phone compresses each 8 KiB block where useful. The gauge receives the next block while writing to flash and verifies the original image before rebooting. A gauge running v1.1.5 uses the original BLE transfer for the first upgrade. Later transfers negotiate compression automatically. See the [GATT protocol](docs/bluetooth-gatt.md#negotiated-compression-and-pipelining).
+
+For both local files and GitHub updates, the app can send just the differences from the running image. It keeps up to five validated firmware images in the phone’s private cache, including confirmed custom installs. The OS can clear this cache. If the gauge supports deltas, the app looks up the exact running SHA-256. On a miss it may check the matching GitHub release’s checksums and download the original binary if the checksum matches. No firmware files or hashes are uploaded. The version in the requested release URL is visible to GitHub.
+
+If you’re offline, the build is custom, or you’ve skipped releases, installation still works. The app uses a patch only where it saves bytes and the source is verified. Otherwise it sends the full data using the best supported mode. An identical local reinstall always uses a full transfer. The gauge reconstructs the entire target in the inactive slot and checks its SHA-256 before switching.
+
+If interrupted before validation, retry from the beginning. The previous app stays bootable. For local images the phone checks the ESP32-S3 target, application descriptor, segment boundaries, size, checksum and embedded SHA-256. The GitHub path checks the release checksum. Firmware signing is disabled, so only install files from a trusted source. The app also compares the post-reboot SHA-256 when available. On older firmware a version alone cannot distinguish custom builds with the same version.
 
 ### Test the iOS BLE connection
 
@@ -111,6 +117,8 @@ Swipe vertically or use Settings:
 ```text
 Dyno Cell -> Vault-Tec -> Night City -> Big Digit -> Neon -> Dyno Cell ...
 ```
+
+Neon digits and the minus sign match the ATMO label strictly between −0.35 and +0.35 gauge psi. The numeric reading still folds to zero at ±0.1 psi inclusive before reference and unit conversion. Ring colors keep their existing thresholds.
 
 Zone colors, arc range, zero angle, and theme-specific settings such as Neon layout, preset, and font persist in NVS. Dyno Cell and Night City each offer a persisted **True black background** toggle that drives unused AMOLED pixels fully off. Dyno Cell keeps the same unlit track color in both modes.
 

@@ -1,5 +1,6 @@
 import CryptoKit
 import XCTest
+import zlib
 @testable import BoostGauge
 
 final class FirmwareUpdateTests: XCTestCase {
@@ -96,4 +97,163 @@ final class FirmwareUpdateTests: XCTestCase {
             XCTAssertTrue(try transfer.accept(Data([1, 1, 32, 0, 0])).finished)
         }
     }
+
+    func testVersion2RawDeflateWindows() throws {
+        var random: UInt32 = 1
+        let prefix = (0..<1024).map { _ in
+            random = 1_664_525 &* random &+ 1_013_904_223
+            return UInt8(truncatingIfNeeded: random >> 24)
+        }
+        let original = Data(prefix) + Data(repeating: 0, count: 8192 - prefix.count)
+        let image = original + Data([42])
+        let transfer = try FirmwareTransfer(image: image, packetSize: 137)
+        transfer.negotiate(deviceInfo: Data(#"{"ota":2}"#.utf8))
+        transfer.subscribed()
+        XCTAssertEqual(transfer.nextPacket(), Data([5, 1, 32, 0, 0]) + Data(SHA256.hash(data: image)))
+        _ = try transfer.accept(Data([0, 0, 0, 0, 0]))
+        var encoded = Data()
+        var opcodes = [UInt8]()
+        while let packet = transfer.nextPacket() {
+            XCTAssertLessThanOrEqual(packet.count, 137)
+            let offset = packet.dropFirst().prefix(4).reversed().reduce(0) { ($0 << 8) + Int($1) }
+            XCTAssertEqual(offset, encoded.count)
+            opcodes.append(packet[0])
+            encoded.append(packet.dropFirst(5))
+        }
+        XCTAssertGreaterThan(opcodes.count, 1)
+        XCTAssertTrue(opcodes.dropLast().allSatisfy { $0 == 2 })
+        XCTAssertEqual(opcodes.last, 6)
+
+        XCTAssertEqual(try inflateRaw(encoded, size: original.count), original)
+        let encodedAck = withUnsafeBytes(of: UInt32(encoded.count).littleEndian) { Data([0]) + Data($0) }
+        XCTAssertThrowsError(try transfer.accept(encodedAck))
+        XCTAssertEqual(try transfer.accept(Data([0, 0, 32, 0, 0])).progress, 8192.0 / 8193.0)
+        XCTAssertEqual(transfer.nextPacket(), Data([7, 0, 32, 0, 0, 42]))
+        XCTAssertNil(transfer.nextPacket())
+        _ = try transfer.accept(Data([0, 1, 32, 0, 0]))
+        XCTAssertEqual(transfer.nextPacket(), Data([3]))
+        XCTAssertTrue(try transfer.accept(Data([1, 1, 32, 0, 0])).finished)
+    }
+
+    private func inflateRaw(_ bytes: Data, size: Int) throws -> Data {
+        var encoded = bytes
+        var stream = z_stream()
+        guard inflateInit2_(&stream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            XCTFail("Could not initialize raw zlib decoder")
+            throw UpdateError("Could not initialize raw zlib decoder")
+        }
+        defer { inflateEnd(&stream) }
+        var decoded = Data(count: size)
+        let result = encoded.withUnsafeMutableBytes { (input: UnsafeMutableRawBufferPointer) in
+            decoded.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
+                stream.next_in = input.bindMemory(to: UInt8.self).baseAddress
+                stream.avail_in = UInt32(input.count)
+                stream.next_out = output.bindMemory(to: UInt8.self).baseAddress
+                stream.avail_out = UInt32(output.count)
+                return inflate(&stream, Z_FINISH)
+            }
+        }
+        XCTAssertEqual(result, Z_STREAM_END)
+        XCTAssertEqual(stream.avail_in, 0)
+        return decoded
+    }
+
+    func testVersion2RequiresNumericAdvertisementAndEnoughWriteCapacity() throws {
+        for (size, advertisement, opcode) in [
+            (136, #"{"ota":2}"#, UInt8(1)),
+            (137, #"{"ota":"2"}"#, 1),
+            (137, #"{"ota":2.5}"#, 1),
+            (244, #"{"ota":3}"#, 1),
+            (512, "{}", 1),
+            (512, #"{"ota":2}"#, 5),
+        ] {
+            let transfer = try FirmwareTransfer(image: Data([42]), packetSize: size)
+            transfer.negotiate(deviceInfo: Data(advertisement.utf8))
+            transfer.subscribed()
+            XCTAssertEqual(transfer.nextPacket()?.first, opcode)
+            XCTAssertLessThanOrEqual(transfer.packetSize, 244)
+        }
+    }
+    func testDeltaNegotiationAndShiftedBlock() throws {
+        var random: UInt32 = 1
+        let target = Data((0..<8192).map { _ in
+            random = 1_664_525 &* random &+ 1_013_904_223
+            return UInt8(truncatingIfNeeded: random >> 24)
+        })
+        let source = Data(repeating: 0, count: 47) + target
+        let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
+        let base = FirmwareBase(image: source, digest: digest)
+        let advert = Data(#"{"ota":2,"delta":1,"sha256":"\#(digest)"}"#.utf8)
+        for (capacity, advertisement, opcode) in [
+            (136, advert, UInt8(1)),
+            (137, Data(#"{"ota":2,"delta":1,"sha256":"different"}"#.utf8), 5),
+            (137, Data(#"{"ota":2,"delta":"1","sha256":"\#(digest)"}"#.utf8), 5),
+            (137, advert, 8),
+        ] {
+            let transfer = try FirmwareTransfer(image: target + Data([42]), packetSize: capacity, base: base)
+            transfer.negotiate(deviceInfo: advertisement)
+            transfer.subscribed()
+            let begin = try XCTUnwrap(transfer.nextPacket())
+            XCTAssertEqual(begin.first, opcode)
+            if opcode == 8 {
+                XCTAssertEqual(begin.count, 69)
+                XCTAssertEqual(begin.suffix(32), Data(SHA256.hash(data: source)))
+                _ = try transfer.accept(Data([0, 0, 0, 0, 0]))
+                let delta = try XCTUnwrap(transfer.nextPacket())
+                XCTAssertEqual(delta.prefix(9), Data([9, 0, 0, 0, 0, 47, 0, 0, 0]))
+                XCTAssertLessThan(delta.count, 137)
+                let patch = try inflateRaw(Data(delta.dropFirst(9)), size: target.count)
+                XCTAssertEqual(Data(zip(source.dropFirst(47), patch).map { $0 ^ $1 }), target)
+                _ = try transfer.accept(Data([0, 0, 32, 0, 0]))
+                XCTAssertEqual(transfer.nextPacket(), Data([7, 0, 32, 0, 0, 42]))
+            }
+        }
+    }
+
+    func testDeltaBaseCacheEvictsAndFallsBack() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = FirmwareBaseCache(directory: directory)
+        var images: [Data] = []
+        var digests: [String] = []
+        for index in 1...6 {
+            var image = Data(repeating: 0, count: 304)
+            image[0] = 0xe9
+            image[1] = 1
+            image[12] = 9
+            image[23] = 1
+            image[29] = 1
+            image[32..<36] = Data([0x32, 0x54, 0xcd, 0xab])
+            image[48..<53] = Data("7.8.9".utf8)
+            image[80..<91] = Data("boost_gauge".utf8)
+            image[180] = UInt8(index)
+            image[303] = image[32..<288].reduce(0xef, ^)
+            image += Data(SHA256.hash(data: image))
+            images.append(image)
+            let digest = await cache.digest(of: image)
+            digests.append(digest)
+            await cache.remember(image)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(index))],
+                                                   ofItemAtPath: directory.appending(path: digest + ".bin").path)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 5)
+        let evicted = await cache.resolve(version: "7.8.9", digest: digests[0], excluding: "") { _, _ in nil }
+        XCTAssertNil(evicted)
+        let cached = await cache.resolve(version: "7.8.9", digest: digests[5], excluding: "") { _, _ in
+            XCTFail("A verified cache hit should skip the network")
+            return nil
+        }
+        XCTAssertEqual(cached?.image, images[5])
+        let identical = await cache.resolve(version: "7.8.9", digest: digests[5], excluding: digests[5]) { _, _ in
+            XCTFail("An identical target should skip delta lookup")
+            return nil
+        }
+        XCTAssertNil(identical)
+        try Data([42]).write(to: directory.appending(path: digests[5] + ".bin"))
+        let wrongDownload = await cache.resolve(version: "7.8.9", digest: digests[5], excluding: "") { _, _ in images[4] }
+        XCTAssertNil(wrongDownload)
+        let exactDownload = await cache.resolve(version: "7.8.9", digest: digests[5], excluding: "") { _, _ in images[5] }
+        XCTAssertEqual(exactDownload?.image, images[5])
+    }
+
 }

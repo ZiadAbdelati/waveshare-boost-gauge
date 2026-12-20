@@ -1828,9 +1828,8 @@ static inline int neon_zone_id(float psi)
     return (dpsi >= s_psi_overboost) ? 2 : (dpsi > 0.05f) ? 1 : 0;
 }
 
-/* ATMO is a display-only word around zero. It deliberately does not add a
- * fourth colour stage: the readout, rings and marquee keep their established
- * vacuum/boost/overboost thresholds and cadence behaviour. */
+/* The zone word and numeric ink share the ATMO window in gauge PSI.
+ * The rings and marquee use the three stages from neon_zone_rgb(). */
 static inline int neon_word_id(float psi)
 {
     if (psi >= s_psi_overboost) return 3;
@@ -3726,7 +3725,7 @@ static void draw_neon_live(lv_event_t *e)
     neon_layout_readout_units(psi, slot_w, dot_w, sign_w, sign_gap,
                               neon_mq(nfs->negative_shift), font_px,
                               nfs->metrics, &r);
-    const uint32_t ink = neon_lit(accent_rgb);
+    const uint32_t ink = neon_lit(neon_word_rgb(theme, psi));
     lv_draw_label_dsc_t dsc; lv_draw_label_dsc_init(&dsc);
     dsc.font = nfs->font; dsc.align = LV_TEXT_ALIGN_CENTER;
     char ch[2] = { 0, 0 };
@@ -4226,7 +4225,9 @@ static void update_neon(const boost_sample_t *sample, const boost_theme_t *theme
     s_neon_psi = psi;
     s_neon_peak_value = fmaxf(s_peak_psi, 0.0f);
     const char *zone = k_neon_zone_words[neon_word_id(psi)];
-    const lv_color_t zc = c(neon_lit(neon_word_rgb(theme, psi)));
+    const uint32_t text_rgb = neon_word_rgb(theme, psi);
+    const bool text_recolor = neon_word_rgb(theme, old_psi) != text_rgb;
+    const lv_color_t zc = c(neon_lit(text_rgb));
     if (s_neon_zone != NULL) {
         if (strcmp(lv_label_get_text(s_neon_zone), zone) != 0) lv_label_set_text(s_neon_zone, zone);
         if (!lv_color_eq(lv_obj_get_style_text_color(s_neon_zone, 0), zc)) lv_obj_set_style_text_color(s_neon_zone, zc, 0);
@@ -4238,9 +4239,7 @@ static void update_neon(const boost_sample_t *sample, const boost_theme_t *theme
          * the old one's tail. */
         (void)zone;
         const int wi = neon_word_id(psi);
-        const bool word_recolor = neon_word_rgb(theme, old_psi) !=
-                                  neon_word_rgb(theme, psi);
-        if (wi != s_neon_word_drawn || word_recolor) {
+        if (wi != s_neon_word_drawn || text_recolor) {
             int bx, by;
             neon_word_box_origin(px_icx(), px_icy(), &bx, &by);
             /* Invalidate only the painted word pixels. Each word's sprite is
@@ -4659,7 +4658,7 @@ static void update_neon(const boost_sample_t *sample, const boost_theme_t *theme
     } else {
         for (uint8_t i = 0; i < r.count; ++i) {
             if (r.cells[i].ch == s_neon_cell_ch[i] &&
-                r.cells[i].x == s_neon_cell_x[i] && !color_flip) continue;
+                r.cells[i].x == s_neon_cell_x[i] && !text_recolor) continue;
             int lo, hi;
             /* The tight scaled span is per-glyph, so a changed cell must cover
              * the OLD glyph's footprint too - the previous occupant may have
@@ -4688,7 +4687,7 @@ static void update_neon(const boost_sample_t *sample, const boost_theme_t *theme
             lv_obj_invalidate_area(s_neon_face, &cell);
         }
         if (r.sign != s_neon_sign_drawn || r.sign_x != s_neon_sign_x ||
-            (r.sign && color_flip)) {
+            (r.sign && text_recolor)) {
             const int lo = (r.sign_x < s_neon_sign_x) ? r.sign_x : s_neon_sign_x;
             const int hi = (r.sign_x > s_neon_sign_x) ? r.sign_x : s_neon_sign_x;
             int l0, l1, h0, h1;

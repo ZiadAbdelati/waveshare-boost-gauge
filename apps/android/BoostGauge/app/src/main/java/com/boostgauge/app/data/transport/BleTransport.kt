@@ -20,7 +20,9 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.boostgauge.app.data.FirmwareImage
 import com.boostgauge.app.data.api.ApiJson
+import com.boostgauge.app.data.hexDigest
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -698,16 +700,28 @@ class BleTransport(
         }
     }
 
+    internal suspend fun readDeltaBaseDigest(): String? = mutex.withLock {
+        deltaBaseDigest(readValue(requireDeviceInfo()), mtu)
+    }
+
     // The same mutex guards every Control request, status poll and long read.
     // Keep it for the entire transfer, including notification setup and cleanup.
     internal suspend fun installFirmware(
-        image: com.boostgauge.app.data.FirmwareImage,
+        image: FirmwareImage,
+        deltaBase: FirmwareImage?,
+        expectedLinkGeneration: Long,
         progress: (Int) -> Unit,
     ) = mutex.withLock {
         withContext(bleDispatcher) {
             val g = requireGatt()
+            check(linkGeneration.value == expectedLinkGeneration) {
+                "Gauge connection changed. Review the firmware and try again."
+            }
             val ota = g.getService(GaugeGatt.service)?.getCharacteristic(GaugeGatt.ota)
                 ?: error("Install a BLE OTA capable version over Wi-Fi first.")
+            val deviceInfo = readValue(requireDeviceInfo())
+            val compressedOta = supportsCompressedOta(deviceInfo, mtu)
+            val source = deltaBase?.takeIf { it.digest.hexDigest() == deltaBaseDigest(deviceInfo, mtu) }
             enableNotify(ota)
             val replies = Channel<ByteArray>(4)
             otaReplies = replies
@@ -725,7 +739,7 @@ class BleTransport(
                             g.writeCharacteristic(ota)
                         }
                     }) { it is GattEvent.CharacteristicWritten && it.status == BluetoothGatt.GATT_SUCCESS }
-                }, receive = { replies.receive() }, progress = progress)
+                }, receive = { replies.receive() }, progress = progress, compressedOta = compressedOta, deltaBase = source)
             } finally {
                 otaReplies = null
                 replies.close()

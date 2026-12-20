@@ -263,6 +263,40 @@ final class AppSessionTests: XCTestCase {
         XCTAssertEqual(fake.connectCalls, 2, "loop stopped: no further connect attempts over a healthy link")
     }
 
+    @MainActor
+    func testFirmwareRebootWithoutDisconnectCallback() async throws {
+        let defaults = makeDefaults()
+        let peer = UUID().uuidString
+        defaults.set(AppSession.Kind.ble.rawValue, forKey: "transport.kind")
+        defaults.set(peer, forKey: "transport.blePeerID")
+        let original = FakeBleLinkTransport(failsUntil: 0)
+        let restored = FakeBleLinkTransport(failsUntil: 0)
+        let session = AppSession(defaults: defaults, bleTransportFactory: {
+            original.connectCalls == 0 ? original : restored
+        })
+        session.startConnectionMonitoring()
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline && session.transportID != ObjectIdentifier(original) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(original.isConnected)
+        session.reconnectAfterFirmwareUpdate(from: original, peer: UUID().uuidString)
+        XCTAssertEqual(original.disconnectCalls, 0)
+        session.reconnectAfterFirmwareUpdate(from: original, peer: peer)
+        XCTAssertEqual(original.disconnectCalls, 1)
+        while Date() < deadline && session.bleInfo == nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(session.transportID, ObjectIdentifier(restored))
+        XCTAssertEqual(session.bleInfo?.firmware, "sim")
+        XCTAssertEqual(session.connectionState, .connected)
+        session.reconnectAfterFirmwareUpdate(from: original, peer: peer)
+        XCTAssertEqual(restored.disconnectCalls, 0)
+        session.disconnectBLE()
+        session.reconnectAfterFirmwareUpdate(from: restored, peer: peer)
+        XCTAssertNil(session.reconnectAttempt)
+    }
+
     func testLinkLossReconnectsAndLoopStops() async throws {
         let defaults = makeDefaults()
         let id = UUID()

@@ -13,6 +13,7 @@ struct BleDeviceInfo {
     let firmware: String
     let api: Int
     let ip: String?
+    var firmwareCapabilities: FirmwareCapabilities? = nil
 }
 
 struct BleFramedResponse {
@@ -339,7 +340,8 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
             firmware = number.stringValue
         }
         let ip = object["ip"] as? String
-        return BleDeviceInfo(name: name, firmware: firmware, api: api, ip: ip)
+        return BleDeviceInfo(name: name, firmware: firmware, api: api, ip: ip,
+                             firmwareCapabilities: try? JSONDecoder().decode(FirmwareCapabilities.self, from: data))
     }
 
     func readStatus(forceRead: Bool = false) async throws -> Data {
@@ -822,6 +824,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         if characteristic === otaChar, let upload {
+            guard peripheral === self.peripheral, !upload.awaitingDeviceInfo else { return }
             guard error == nil, characteristic.isNotifying else {
                 finishUpload(error ?? TransportError.notConnected)
                 return
@@ -841,7 +844,20 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if peripheral === self.peripheral, characteristic === deviceInfoChar,
+           let upload, upload.awaitingDeviceInfo, let otaChar {
+            guard canIssueATT(peripheral, "OTA notify") else {
+                finishUpload(TransportError.notConnected)
+                return
+            }
+            self.upload?.awaitingDeviceInfo = false
+            upload.transfer.negotiate(deviceInfo: error == nil ? characteristic.value : nil)
+            upload.timer.schedule(deadline: .now() + 30)
+            peripheral.setNotifyValue(true, for: otaChar)
+            return
+        }
         if characteristic === otaChar, let upload {
+            guard peripheral === self.peripheral, upload.transfer.hasBegun else { return }
             do {
                 if let error { throw error }
                 let ack = try upload.transfer.accept(characteristic.value ?? Data())
@@ -882,6 +898,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
 
     // MARK: - Exclusive firmware upload
     private struct Upload {
+        var awaitingDeviceInfo = false
         let transfer: FirmwareTransfer
         let timer: DispatchSourceTimer
         let began: @MainActor () -> Void
@@ -893,6 +910,17 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         get async { await withCheckedContinuation { done in queue.async { done.resume(returning: self.upload != nil) } } }
     }
 
+    var supportsDeltaWrites: Bool {
+        get async {
+            await withCheckedContinuation { done in
+                queue.async {
+                    let packetSize = self.peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 0
+                    done.resume(returning: self.isConnected && self.otaChar != nil && packetSize >= 137)
+                }
+            }
+        }
+    }
+
     func cancelFirmware() {
         queue.async {
             guard self.upload?.transfer.canCancel == true else { return }
@@ -900,7 +928,20 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         }
     }
 
-    func installFirmware(_ image: Data, began: @escaping @MainActor () -> Void, progress: @escaping @MainActor (Double) -> Void) async throws -> Bool {
+    func installFirmware(_ image: Data, base: FirmwareBase? = nil, began: @escaping @MainActor () -> Void, progress: @escaping @MainActor (Double) -> Void) async throws -> Bool {
+        // Give a Control poll that started during base lookup time to finish.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while true {
+            do {
+                return try await startFirmware(image, base: base, began: began, progress: progress)
+            } catch TransportError.busy where ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    private func startFirmware(_ image: Data, base: FirmwareBase?, began: @escaping @MainActor () -> Void,
+                               progress: @escaping @MainActor (Double) -> Void) async throws -> Bool {
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Bool, Error>) in
             queue.async {
                 guard let peripheral = self.peripheral, self.isConnected, peripheral.state == .connected else {
@@ -911,13 +952,17 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
                     done.resume(throwing: UpdateError("This gauge needs one Wi-Fi firmware update to enable Bluetooth updates."))
                     return
                 }
-                guard self.upload == nil, self.readPending == nil, self.requestPending == nil else {
+                guard self.upload == nil else {
                     done.resume(throwing: UpdateError("Gauge is busy. Try again in a moment."))
+                    return
+                }
+                guard self.readPending == nil, self.requestPending == nil else {
+                    done.resume(throwing: TransportError.busy)
                     return
                 }
                 do {
                     let length = peripheral.maximumWriteValueLength(for: .withoutResponse)
-                    let transfer = try FirmwareTransfer(image: image, packetSize: length)
+                    let transfer = try FirmwareTransfer(image: image, packetSize: length, base: base)
                     let timer = DispatchSource.makeTimerSource(queue: self.queue)
                     timer.setEventHandler { [weak self, weak transfer] in
                         guard let self, let transfer, self.upload?.transfer === transfer else { return }
@@ -926,7 +971,12 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
                     self.upload = Upload(transfer: transfer, timer: timer, began: began, progress: progress, continuation: done)
                     timer.schedule(deadline: .now() + 30)
                     timer.resume()
-                    peripheral.setNotifyValue(true, for: characteristic)
+                    if transfer.canUseVersion2, let deviceInfo = self.deviceInfoChar {
+                        self.upload?.awaitingDeviceInfo = true
+                        peripheral.readValue(for: deviceInfo)
+                    } else {
+                        peripheral.setNotifyValue(true, for: characteristic)
+                    }
                 } catch { done.resume(throwing: error) }
             }
         }
@@ -944,7 +994,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
             return
         }
         if let error {
-            if isConnected, let peripheral, peripheral.state == .connected, let otaChar {
+            if upload.transfer.hasBegun, isConnected, let peripheral, peripheral.state == .connected, let otaChar {
                 if peripheral.canSendWriteWithoutResponse {
                     peripheral.writeValue(Data([4]), for: otaChar, type: .withoutResponse)
                 } else {
@@ -962,9 +1012,11 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
 
     private func pumpUpload() {
         guard let upload, let peripheral, peripheral.state == .connected, let otaChar else { return }
-        while peripheral.canSendWriteWithoutResponse, let packet = upload.transfer.nextPacket() {
+        while peripheral.canSendWriteWithoutResponse {
+            let hadBegun = upload.transfer.hasBegun
+            guard let packet = upload.transfer.nextPacket() else { break }
             peripheral.writeValue(packet, for: otaChar, type: .withoutResponse)
-            if packet.first == 1 { Task { @MainActor in upload.began() } }
+            if !hadBegun, upload.transfer.hasBegun { Task { @MainActor in upload.began() } }
         }
     }
 

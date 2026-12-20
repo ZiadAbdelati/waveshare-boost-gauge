@@ -189,7 +189,9 @@ static uint16_t s_log_val_handle;
 static uint16_t s_ota_val_handle;
 static uint16_t s_dev_info_val_handle;
 
-static char s_device_info[128];
+static char s_device_info[256];
+static char s_delta_info[96];
+static portMUX_TYPE s_info_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_ble_sta_ip[32] = "";
 static size_t s_pending_logs_limit = 0;
 
@@ -197,22 +199,29 @@ static void app_device_info_rebuild(void)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
     char ip_part[48];
-    if (s_ble_sta_ip[0] != '\0') {
-        snprintf(ip_part, sizeof(ip_part), ",\"ip\":\"%s\"", s_ble_sta_ip);
+    char ip[sizeof(s_ble_sta_ip)];
+    portENTER_CRITICAL(&s_info_lock);
+    memcpy(ip, s_ble_sta_ip, sizeof(ip));
+    portEXIT_CRITICAL(&s_info_lock);
+    if (ip[0] != '\0') {
+        snprintf(ip_part, sizeof(ip_part), ",\"ip\":\"%s\"", ip);
     } else {
         ip_part[0] = '\0';
     }
     snprintf(s_device_info, sizeof(s_device_info),
-             "{\"name\":\"BoostGauge\",\"fw\":\"%s\",\"api\":1%s}",
-             desc != NULL ? desc->version : "unknown", ip_part);
+             "{\"name\":\"BoostGauge\",\"fw\":\"%s\",\"api\":1,\"ota\":2%s%s}",
+             desc != NULL ? desc->version : "unknown", ip_part, s_delta_info);
 }
 
 void boost_app_ble_set_sta_ip(const char *ip)
 {
     if (ip != NULL) {
-        snprintf(s_ble_sta_ip, sizeof(s_ble_sta_ip), "%s", ip);
+        char snapshot[sizeof(s_ble_sta_ip)] = {0};
+        snprintf(snapshot, sizeof(snapshot), "%s", ip);
+        portENTER_CRITICAL(&s_info_lock);
+        memcpy(s_ble_sta_ip, snapshot, sizeof(snapshot));
+        portEXIT_CRITICAL(&s_info_lock);
     }
-    app_device_info_rebuild();
 }
 
 /* Per-connection log CSV cache ("generate on demand into a heap buffer").
@@ -1335,15 +1344,10 @@ static int app_dev_info_access(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    ESP_LOGI(TAG, "device info read: conn=%u offset=%u len=%u",
-             (unsigned)conn_handle, (unsigned)ctxt->offset,
-             (unsigned)strlen(s_device_info));
-    const size_t len = strlen(s_device_info);
-    if (ctxt->offset >= len) {
-        return BLE_ATT_ERR_INVALID_OFFSET;
-    }
-    const int rc = os_mbuf_append(ctxt->om, s_device_info + ctxt->offset,
-                                  (uint16_t)(len - ctxt->offset));
+    // NimBLE ble_gatts_val_access applies the read-blob offset itself.
+    // Hold one snapshot across fragments even if the station IP changes.
+    if (ctxt->offset == 0) app_device_info_rebuild();
+    const int rc = os_mbuf_append(ctxt->om, s_device_info, (uint16_t)strlen(s_device_info));
     return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -1578,6 +1582,23 @@ static int app_gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGW(TAG, "unexpected passkey action %u",
                  (unsigned)event->passkey.params.action);
         return 0;
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        struct ble_gap_conn_desc peer;
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &peer) == 0) {
+            ESP_LOGI(TAG, "interval=%u us latency=%u (update status=%d)",
+                     (unsigned)peer.conn_itvl * 1250u, (unsigned)peer.conn_latency,
+                     event->conn_update.status);
+        }
+        return 0;
+    }
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        ESP_LOGI(TAG, "PHY RX=%u TX=%u (update status=%d)", (unsigned)event->phy_updated.rx_phy,
+                 (unsigned)event->phy_updated.tx_phy, event->phy_updated.status);
+        return 0;
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        ESP_LOGI(TAG, "data length RX=%u TX=%u", (unsigned)event->data_len_chg.max_rx_octets,
+                 (unsigned)event->data_len_chg.max_tx_octets);
+        return 0;
     case BLE_GAP_EVENT_MTU:
         if (event->mtu.channel_id == BLE_L2CAP_CID_ATT) {
             s_att_mtu = event->mtu.value;
@@ -1708,6 +1729,11 @@ static void app_driver_task(void *arg)
 
         switch (ev.type) {
         case APP_EV_START:
+            if (!s_delta_info[0]) {
+                const char *hash = boost_ble_ota_source_sha256();
+                if (hash) snprintf(s_delta_info, sizeof(s_delta_info),
+                                   ",\"delta\":1,\"sha256\":\"%s\"", hash);
+            }
             s_want_adv = true;
             adv_retries = 0;
             app_adv_attempt(&adv_retries);
@@ -1968,7 +1994,6 @@ void boost_app_ble_init(void)
         s_enabled = app_ble_nvs_read_enabled();
     }
 
-    app_device_info_rebuild();
 
     /* Host-dependent config only when the shared host is already mounted
      * (tpmsBle boot path). Otherwise start() registers after mounting. */

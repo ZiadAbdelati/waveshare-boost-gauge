@@ -63,6 +63,7 @@ def build_registry() -> list[TestSpec]:
         "test_web_api_contract.py",
         "test_gatt_contract.py",
         "test_ble_ota.py",
+        "test_delta_source.py",
         "test_ota_writer.py",
         "test_theme_store_invariants.py",
         "test_nvs_key_inventory.py",

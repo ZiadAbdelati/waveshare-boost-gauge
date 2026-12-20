@@ -654,9 +654,19 @@ final class AppSession: ObservableObject {
         }
     }
 
+    /// CoreBluetooth can still report the pre-reboot connection after OTA.
+    /// Let normal link monitoring win if it has already started recovery.
+    @MainActor
+    func reconnectAfterFirmwareUpdate(from original: any BLELinkTransport, peer: String) {
+        guard kind == .ble, lastPeerID() == peer,
+              transportID == ObjectIdentifier(original) else { return }
+        handleBleLinkLost()
+    }
+
     /// Release a dead link and hand off to the indefinite reconnect loop.
     @MainActor
-    private func handleBleLinkLost() {        guard kind == .ble, transport != nil else { return }
+    private func handleBleLinkLost() {
+        guard kind == .ble, transport != nil else { return }
         stopBleLinkMonitoring()
         transport?.disconnect()
         transport = nil

@@ -9,6 +9,8 @@ import androidx.lifecycle.viewModelScope
 import com.boostgauge.app.AppContainer
 import com.boostgauge.app.data.FirmwareImage
 import com.boostgauge.app.data.FirmwareRelease
+import com.boostgauge.app.data.hexDigest
+import com.boostgauge.app.data.transport.runningFirmwareDigest
 import com.boostgauge.app.data.LocalFirmware
 import com.boostgauge.app.data.readLocalFirmware
 import com.boostgauge.app.data.sameFirmwareVersion
@@ -118,6 +120,7 @@ internal class FirmwareViewModel : ViewModel() {
             val selectedImage = local?.image ?: requireNotNull(image)
             val size = selectedImage.bytes.size
             val api = GaugeApi { transport }
+            val generation = transport.linkGeneration.value
             val before = api.getState()
             val sameVersion = sameFirmwareVersion(tag, before.firmwareVersion)
             if (local == null) {
@@ -127,9 +130,19 @@ internal class FirmwareViewModel : ViewModel() {
                     "Gauge version changed. Review the firmware and confirm again."
                 }
             }
-            val generation = transport.linkGeneration.value
+            val targetDigest = selectedImage.digest.hexDigest()
+            val baseDigest = optionalDeviceInfo { transport.readDeltaBaseDigest() }
+            val base = if (baseDigest != null && baseDigest != targetDigest) {
+                withContext(Dispatchers.IO) {
+                    container.firmwareBaseCache.resolve(before.firmwareVersion, baseDigest)
+                }
+            } else null
+            check(container.transportController.transport.value === transport &&
+                transport.linkGeneration.value == generation) {
+                "Gauge connection changed. Review the firmware and try again."
+            }
             var finalWriteAt = 0L
-            val acknowledged = transport.installFirmware(selectedImage) { count ->
+            val acknowledged = transport.installFirmware(selectedImage, base, generation) { count ->
                 val fraction = count.toFloat() / size
                 if (count == size) finalWriteAt = SystemClock.elapsedRealtime()
                 current.value = current.value.copy(
@@ -146,6 +159,7 @@ internal class FirmwareViewModel : ViewModel() {
             current.value = current.value.copy(message = "Waiting for the gauge to restart…")
             val verified = withTimeoutOrNull(60_000) {
                 transport.linkGeneration.first { it > generation }
+                val restartedGeneration = transport.linkGeneration.value
                 val after = try {
                     api.getState()
                 } catch (e: CancellationException) {
@@ -155,10 +169,18 @@ internal class FirmwareViewModel : ViewModel() {
                 }
                 val rebooted = after.uptimeMs > 0 &&
                     after.uptimeMs <= SystemClock.elapsedRealtime() - finalWriteAt + 1_000
-                confirmsFirmwareInstall(tag, after.firmwareVersion, rebooted, sameVersion, acknowledged)
+                val runningDigest = optionalDeviceInfo { runningFirmwareDigest(transport.readDeviceInfo()) }
+                container.transportController.transport.value === transport &&
+                    transport.linkGeneration.value == restartedGeneration &&
+                    (runningDigest == null || runningDigest == targetDigest) &&
+                    confirmsFirmwareInstall(tag, after.firmwareVersion, rebooted, sameVersion,
+                        acknowledged || (baseDigest != null && baseDigest != targetDigest &&
+                            runningDigest == targetDigest))
             }
-            if (verified == true) "Installed $tag"
-            else "Installation unconfirmed. Reconnect to check the firmware version."
+            if (verified == true) {
+                withContext(Dispatchers.IO) { container.firmwareBaseCache.store(selectedImage) }
+                "Installed $tag"
+            } else "Installation unconfirmed. Reconnect to check the firmware version."
         }
 }
 
@@ -170,3 +192,11 @@ internal fun confirmsFirmwareInstall(
     acknowledged: Boolean,
 ): Boolean = rebooted && (!sameVersion || acknowledged) &&
     sameFirmwareVersion(tag, runningVersion)
+
+private suspend fun <T> optionalDeviceInfo(read: suspend () -> T): T? = try {
+    read()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
+}

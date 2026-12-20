@@ -1,15 +1,13 @@
-# v1.1.5 — Bluetooth firmware updates
+# v1.1.6 — Faster Bluetooth firmware updates
 
-**One Wi-Fi or USB update is required.** If your gauge runs v1.1.4 or earlier, install this release using `boost_gauge.bin` through the web dashboard or flash over USB. Once v1.1.5 is running, you can reinstall it over Bluetooth with the updated companion app.
+A gauge running v1.1.5 can install this update over Bluetooth. The first transfer uses the original protocol. Gauges running v1.1.4 or earlier can install `boost_gauge.bin` through the web dashboard or update over USB.
 
-- **Local files.** In **Settings → About**, tap **Choose firmware file…** and select a trusted `.bin` from your phone. To test a reinstall, use this release’s `boost_gauge.bin`. The app checks the chip, application, image structure and embedded checksums before you can install. These checks cannot authenticate the author. Older firmware may remove Bluetooth updates and require Wi-Fi or USB to recover.
-- **Phone downloads.** Settings → About checks GitHub and downloads newer gauge firmware on the phone. Both apps verify the application name, version and SHA-256 before offering installation.
-- **Bluetooth installation.** Park and keep the gauge powered. Choose **Install via Bluetooth**, then briefly tap the gauge with two fingers within 15 seconds. Gauge Wi-Fi and OBD pause during transfer. Keep the app open while the gauge verifies the image and restarts. If interrupted before validation, retry from the beginning.
-- **Appearance.** A single sun or moon in the upper right of Settings switches modes. Both apps remember the choice and keep the tab titles aligned.
+- **Faster BLE.** The phone compresses firmware blocks, and the gauge receives the next block while the previous one is written. The gauge requests faster link settings and logs what the phone negotiates.
+- **Phone-generated deltas.** Both apps use the exact running image from their five-image cache or GitHub to calculate patches. A missing or mismatched source falls back to a full transfer. Local files work offline and still support same-version reinstalls.
+- **iPhone reconnect.** After the gauge restarts, the app can release a stale Bluetooth connection and reconnect to verify the running firmware.
+- **Neon digits.** The digits and minus sign match the ATMO label strictly between −0.35 and +0.35 gauge psi. The numeric zero fold remains ±0.1 psi, and the rings keep their existing color thresholds.
 
-Firmware and both apps use version 1.1.5. The refreshed Android app is build 17 and iOS is build 15. The gauge firmware is unchanged. [Companion app source](https://github.com/ZiadAbdelati/waveshare-boost-gauge/tree/apps-v1.1.5-ios15-android17/apps) is tagged separately from the original firmware. The iOS packages are unsigned and require signing before installation.
-
-**Verification limits.** No physical gauge run for this version. Bluetooth update speed, radio recovery, installation and reboot on the gauge, and wireless CarPlay coexistence remain unverified. v0.9.7 is the last release with recorded physical verification.
+Android is build 18. iOS is build 16. The iOS packages require signing before installation.
 
 ## Downloads
 
@@ -20,7 +18,7 @@ Firmware and both apps use version 1.1.5. The refreshed Android app is build 17 
 | `bootloader.bin`, `partition-table.bin`, `ota_data_initial.bin` | Separate firmware partitions |
 | `flash.sh`, `flash_args` | Full-flash helper and flash layout |
 | `BoostGauge-android-debug.apk` | Android and head-unit installer |
-| `BoostGauge-1.1.5-ios.ipa` | Unsigned arm64 iOS package for sideloading |
+| `BoostGauge-1.1.6-ios.ipa` | Unsigned arm64 iOS package for sideloading |
 | `BoostGauge-ios-app.zip` | Same iOS device build as an app bundle |
 | `SHA256SUMS` | SHA-256 checksums for all packaged files |
 
@@ -30,4 +28,8 @@ require signing before installation on a device.
 
 ## Build verification
 
-All 19 host checks passed, including the iOS simulator suite. All 153 Android unit tests passed. Both local file readers accepted the tagged application images and rejected 23 invalid files each. The four firmware partitions match their offsets in the merged image. Physical gauge testing was waived for v1.1.5.
+Physical gauge testing was waived for v1.1.6. Bluetooth throughput, physical display cadence, rollback and radio recovery on a real gauge remain unverified for this release.
+
+Both companion builds passed package validation. The Android APK uses the same signing certificate as the v1.1.5 APK. All four firmware partitions match their offsets in the merged image. A host replay of Swift-generated delta packets reconstructed the v1.1.6 application byte for byte from the v1.1.5 file. This replay measured payload size only and used the host flash and inflate substitutes.
+
+The host suite passed 19 of 20 checks on its first run. The iOS simulator passed 132 of 133 tests. Its offline gauge preview test passed on an isolated retry. The preview assets in the IPA match v1.1.5 byte for byte. Android reported 159 passing unit tests. The staged release passed all 45 version and artifact checks.
