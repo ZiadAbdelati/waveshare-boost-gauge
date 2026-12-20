@@ -50,6 +50,7 @@ static char s_sta_ip[16];
 static char s_ap_ssid[33];
 static bool s_sta_got_ip;
 static bool s_started;
+static volatile bool s_paused;
 static int s_rssi = 0;
 static esp_netif_t *s_ap_netif;
 static esp_netif_t *s_sta_netif;
@@ -145,6 +146,7 @@ static void scan_and_connect_task(void *arg)
 static void reconnect_timer_cb(TimerHandle_t timer)
 {
     (void)timer;
+    if (s_paused) return;
     if (s_cfg.mode == BOOST_NET_MODE_APSTA && s_cfg.saved_count > 0 && !s_sta_got_ip && s_ap_clients == 0) {
         if (s_scan_conn_task == NULL) {
             xTaskCreate(scan_and_connect_task, "wifi_scan_conn", 4096, NULL, 3, &s_scan_conn_task);
@@ -304,6 +306,7 @@ static esp_err_t apply_sta_config(void)
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
+    if (s_paused) return;
     if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         s_ap_clients++;
         ESP_LOGI(TAG, "SoftAP client connected, active clients: %d", s_ap_clients);
@@ -431,6 +434,32 @@ esp_err_t boost_network_start(uint32_t timeout_ms)
      * web server is listening - see boost_web_start() for why that ordering
      * is load-bearing for OTA rollback confirmation. */
     return ESP_OK;
+}
+
+esp_err_t boost_network_pause(void)
+{
+    if (!s_started) return ESP_OK;
+    s_paused = true;
+    esp_err_t err = esp_wifi_stop();
+    if (err != ESP_OK) {
+        s_paused = false;
+        return err;
+    }
+    if (s_reconnect_timer) xTimerStop(s_reconnect_timer, 0);
+    s_ap_clients = 0;
+    s_sta_got_ip = false;
+    s_sta_ip[0] = '\0';
+    s_rssi = 0;
+    boost_app_ble_set_sta_ip("");
+    return ESP_OK;
+}
+
+void boost_network_resume(void)
+{
+    if (!s_paused) return;
+    s_paused = false;
+    /* STA_START schedules the usual saved-network scan. */
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_start());
 }
 
 /* Block up to timeout_ms waiting for the STA to join and land a DHCP lease.

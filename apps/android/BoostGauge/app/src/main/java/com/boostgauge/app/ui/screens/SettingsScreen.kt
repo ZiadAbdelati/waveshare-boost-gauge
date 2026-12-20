@@ -1,5 +1,9 @@
 package com.boostgauge.app.ui.screens
 
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
+import com.boostgauge.app.ui.viewmodels.FirmwareViewModel
 import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
@@ -48,9 +52,6 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.ui.graphics.Color
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -92,7 +93,6 @@ import com.boostgauge.app.ui.PressureUnit
 import com.boostgauge.app.ui.Timezones
 import com.boostgauge.app.ui.components.CaptionText
 import com.boostgauge.app.ui.components.GroupedSection
-import com.boostgauge.app.ui.components.GroupedSectionHeader
 import com.boostgauge.app.ui.components.MetricRow
 import com.boostgauge.app.ui.components.Pill
 import com.boostgauge.app.ui.displayLabel
@@ -130,6 +130,8 @@ fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
             }
         },
     )
+    val updater: FirmwareViewModel = viewModel()
+    val update by updater.state.collectAsState()
     val state by viewModel.state.collectAsState()
     val selection by viewModel.transportSelection.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
@@ -158,6 +160,32 @@ fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
                 SettingsPage.entries.firstOrNull { it.name == aliased }
                     ?: SettingsPage.entries.firstOrNull { it.title == name }
                     ?: SettingsPage.entries.firstOrNull { it.title == aliased }
+            },
+        )
+    }
+    val connectedStatus = status.takeIf { connectionStatus == ConnectionStatus.Connected }
+    LaunchedEffect(page) {
+        if (page == SettingsPage.About && update.release == null) updater.checkLatest(connectedStatus?.firmwareVersion)
+    }
+    if (update.installing) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        androidx.compose.runtime.DisposableEffect(view) {
+            val previous = view.keepScreenOn
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = previous }
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Updating gauge") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(update.message)
+                    update.progress?.let { androidx.compose.material3.LinearProgressIndicator(progress = { it }) }
+                    Text("Keep the gauge powered and this app open.", style = BoostFootnote)
+                }
+            },
+            confirmButton = {
+                if (update.cancellable) TextButton(onClick = updater::cancel) { Text("Cancel") }
             },
         )
     }
@@ -192,7 +220,20 @@ fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = { viewModel.refreshAll() }) {
+                if (page == null) {
+                    val dark = appearance == AppearanceMode.DARK ||
+                        (appearance == AppearanceMode.SYSTEM && isSystemInDarkTheme())
+                    IconButton(onClick = {
+                        scope.launch {
+                            container.settingsStore.setAppearance(if (dark) AppearanceMode.LIGHT else AppearanceMode.DARK)
+                        }
+                    }) {
+                        Icon(
+                            if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                            contentDescription = if (dark) "Switch to light mode" else "Switch to dark mode",
+                        )
+                    }
+                } else IconButton(onClick = { viewModel.refreshAll() }) {
                     Icon(
                         Icons.Filled.Refresh,
                         contentDescription = "Refresh settings",
@@ -203,11 +244,6 @@ fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
         }
         when (page) {
             null -> {
-                item {
-                    AppearanceSection(appearance) { mode ->
-                        scope.launch { container.settingsStore.setAppearance(mode) }
-                    }
-                }
                 item {
                     SettingsMenu(onNavigate = { page = it })
                 }
@@ -328,7 +364,7 @@ fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
                 )
             }
             SettingsPage.About -> item {
-                AboutSection(status = status)
+                AboutSection(connectedStatus, updater, container)
             }
         }
     }
@@ -395,28 +431,6 @@ private fun SettingsMenu(onNavigate: (SettingsPage) -> Unit) {
             }
             if (index < SettingsPage.entries.lastIndex) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppearanceSection(selected: AppearanceMode, onSelect: (AppearanceMode) -> Unit) {
-    Column(Modifier.fillMaxWidth()) {
-        GroupedSectionHeader("Appearance")
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            AppearanceMode.entries.forEachIndexed { index, mode ->
-                SegmentedButton(
-                    selected = selected == mode,
-                    onClick = { onSelect(mode) },
-                    shape = SegmentedButtonDefaults.itemShape(index, AppearanceMode.entries.size),
-                ) {
-                    Text(when (mode) {
-                        AppearanceMode.SYSTEM -> "System"
-                        AppearanceMode.LIGHT -> "Light"
-                        AppearanceMode.DARK -> "Dark"
-                    })
-                }
             }
         }
     }
@@ -1384,7 +1398,12 @@ private fun WifiSection(
 
 
 @Composable
-private fun AboutSection(status: com.boostgauge.app.data.api.Status?) {
+private fun AboutSection(
+    status: com.boostgauge.app.data.api.Status?,
+    updater: FirmwareViewModel,
+    container: AppContainer,
+) {
+    val update by updater.state.collectAsState()
     val context = LocalContext.current
     val appVersion = try {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -1412,6 +1431,30 @@ private fun AboutSection(status: com.boostgauge.app.data.api.Status?) {
             ) {
                 Text("Firmware", style = BoostMetric, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(firmware, style = BoostMetricValue, color = MaterialTheme.colorScheme.onSurface)
+            }
+            update.release?.let { release ->
+                val newer = status?.let { runCatching { com.boostgauge.app.data.newerRelease(release.tag, firmware) }.getOrNull() }
+                Text(when (newer) {
+                    true -> "Available on GitHub · ${release.tag}"
+                    false -> "Up to date · latest release ${release.tag}"
+                    null -> "GitHub · ${release.tag} · Connect a gauge with a known version to install."
+                })
+                if (newer != false) {
+                    if (update.downloaded) {
+                        Text("Park first. Wi-Fi and OBD pause during installation.", style = BoostFootnote)
+                        Button(onClick = { updater.install(container) }, enabled = !update.busy && newer == true) {
+                            Text("Install via Bluetooth")
+                        }
+                    } else {
+                        Button(onClick = updater::download, enabled = !update.busy) {
+                            Text("Download ${release.tag} · ${release.size / 1000} KB")
+                        }
+                    }
+                }
+            }
+            if (update.message.isNotEmpty()) Text(update.message, style = BoostFootnote)
+            TextButton(onClick = { updater.checkLatest(status?.firmwareVersion) }, enabled = !update.busy) {
+                Text("Check for updates")
             }
         }
     }

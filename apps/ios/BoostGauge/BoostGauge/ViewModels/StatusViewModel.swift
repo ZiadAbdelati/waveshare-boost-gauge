@@ -79,6 +79,7 @@ final class StatusViewModel: ObservableObject {
 
     func forceRefresh() async {
         guard let transport else { return }
+        if let ble = transport as? BleTransport, await ble.uploading { return }
         do {
             let response = try await transport.get("state")
             guard response.status == 200 else {

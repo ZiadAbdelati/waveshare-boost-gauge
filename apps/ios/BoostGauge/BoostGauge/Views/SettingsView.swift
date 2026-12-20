@@ -4,6 +4,8 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject var session: AppSession
     @StateObject private var vm = SettingsViewModel()
+    @StateObject private var updater = FirmwareUpdater()
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("appearance") private var appearance = "system"
 
     @State private var bleDevices: [BleDevice] = []
@@ -16,15 +18,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Appearance") {
-                    Picker("Appearance", selection: $appearance) {
-                        Text("System").tag("system")
-                        Text("Light").tag("light")
-                        Text("Dark").tag("dark")
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("appearancePicker")
-                }
                 Section {
                     NavigationLink(destination: connectionPage) {
                         Label("Connection", systemImage: "wave.3.right")
@@ -54,9 +47,18 @@ struct SettingsView: View {
                     }
                 }
             }
-.gaugeScrollBottomMargin()
-                        .navigationTitle("Settings")
+            .gaugeScrollBottomMargin()
+            .navigationTitle("Settings")
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        appearance = colorScheme == .dark ? "light" : "dark"
+                    } label: {
+                        Image(systemName: colorScheme == .dark ? "sun.max" : "moon")
+                    }
+                    .accessibilityLabel(colorScheme == .dark ? "Switch to light mode" : "Switch to dark mode")
+                    .accessibilityIdentifier("appearanceToggle")
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: { Task { await vm.loadAll() } }) {
                         Image(systemName: "arrow.clockwise")
@@ -134,7 +136,10 @@ struct SettingsView: View {
     }
 
     private var aboutPage: some View {
-        Form { aboutSection }
+        Form {
+            aboutSection
+            FirmwareSection(updater: updater)
+        }
             .navigationTitle("About")
             // One device-info retry per About visit: a connect-time read
             // failure leaves bleInfo nil forever otherwise (the connect path
@@ -143,6 +148,7 @@ struct SettingsView: View {
                 if session.connectionState == .connected, session.bleInfo?.firmware == nil {
                     await session.refreshBleInfo()
                 }
+                if updater.release == nil { await updater.check(on: session) }
                 await refreshLiveFirmware()
             }
     }

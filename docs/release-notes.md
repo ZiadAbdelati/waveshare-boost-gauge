@@ -5,6 +5,18 @@ The latest release notes also ship in `release/` (see `release/README.md`). Preb
 > Notes for v0.9.x live in `release/README.md` and `docs/regression-ledger.md`;
 > this file resumes at v1.0.0.
 
+## v1.1.5
+
+**One Wi-Fi or USB update is required.** If your gauge runs v1.1.4 or earlier, install this release using `boost_gauge.bin` through the web dashboard or flash over USB. Bluetooth updates become available for the next newer firmware release.
+
+- **Phone downloads.** Settings → About checks GitHub and downloads newer gauge firmware on the phone. Both apps verify the application name, version and SHA-256 before offering installation.
+- **Bluetooth installation.** Park and keep the gauge powered. Choose **Install via Bluetooth**, then briefly tap the gauge with two fingers within 15 seconds. Gauge Wi-Fi and OBD pause during transfer. Keep the app open while the gauge verifies the image and restarts. If interrupted before validation, retry from the beginning.
+- **Appearance.** A single sun or moon in the upper right of Settings switches modes. Both apps remember the choice and keep the tab titles aligned.
+
+Firmware and both apps use version 1.1.5. Android is build 16 and iOS is build 14. The iOS packages are unsigned and require signing before installation.
+
+**Verification limits.** No physical gauge run for this version. Bluetooth update speed, radio recovery, installation and reboot on the gauge, and wireless CarPlay coexistence remain unverified. v0.9.7 is the last release with recorded physical verification.
+
 ## v1.1.4
 
 - **Android Bluetooth.** The in-app scanner now identifies BoostGauge using the

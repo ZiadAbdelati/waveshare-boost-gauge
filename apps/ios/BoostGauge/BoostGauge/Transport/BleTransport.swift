@@ -111,6 +111,11 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     static let logUUID = CBUUID(string: "b6a00003-0000-4000-8000-00000000b6a0")
     static let deviceInfoUUID = CBUUID(string: "b6a00004-0000-4000-8000-00000000b6a0")
 
+    static let otaUUID = CBUUID(string: "b6a00005-0000-4000-8000-00000000b6a0")
+    private var otaChar: CBCharacteristic?
+    private var upload: Upload?
+    var supportsOTA: Bool { otaChar != nil }
+
     private let queue = DispatchQueue(label: "com.boostgauge.ble")
     private let framer = BleRequestFramer()
     private var central: CBCentralManager!
@@ -447,7 +452,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
 
     private func resubscribeNotifications() {
         queue.async { [weak self] in
-            guard let self, let peripheral = self.peripheral,
+            guard let self, self.upload == nil, let peripheral = self.peripheral,
                   self.canIssueATT(peripheral, "resubscribe control notify") else { return }
             if let controlChar = self.controlChar {
                 peripheral.setNotifyValue(true, for: controlChar)
@@ -469,6 +474,10 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     private func enqueueSend(method: String, path: String, body: [String: Any], timeout: TimeInterval, continuation: CheckedContinuation<Resp, Error>) {
+        guard upload == nil else {
+            continuation.resume(throwing: TransportError.busy)
+            return
+        }
         if requestPending != nil {
             sendWaiters.append { [weak self] in
                 guard let self else {
@@ -523,6 +532,10 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
                 var consecutiveFailures = 0
                 while !Task.isCancelled {
                     guard let self else { return }
+                    if await self.uploading {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        continue
+                    }
                     do {
                         let response = try await self.send("GET", path: "state", body: [:], timeout: 3, maxRetries: 0)
                         consecutiveFailures = 0
@@ -593,7 +606,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         guard let peripheral else { throw TransportError.notConnected }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             queue.async {
-                guard self.readPending == nil else {
+                guard self.upload == nil, self.readPending == nil else {
                     continuation.resume(throwing: TransportError.busy)
                     return
                 }
@@ -750,6 +763,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         if peripheral === self.peripheral {
+            finishUpload(error ?? TransportError.notConnected)
             if connectPending != nil {
                 failConnectIfPending(error ?? TransportError.notConnected)
             } else if isConnected {
@@ -775,7 +789,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
             return
         }
         peripheral.discoverCharacteristics(
-            [Self.controlUUID, Self.statusUUID, Self.logUUID, Self.deviceInfoUUID],
+            [Self.controlUUID, Self.statusUUID, Self.logUUID, Self.deviceInfoUUID, Self.otaUUID],
             for: service
         )
     }
@@ -785,6 +799,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
             failConnectIfPending(error ?? TransportError.characteristicNotFound)
             return
         }
+        otaChar = characteristics.first { $0.uuid == Self.otaUUID }
         controlChar = characteristics.first { $0.uuid == Self.controlUUID }
         statusChar = characteristics.first { $0.uuid == Self.statusUUID }  // read-only (no notify)
         logChar = characteristics.first { $0.uuid == Self.logUUID }
@@ -806,6 +821,15 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic === otaChar, let upload {
+            guard error == nil, characteristic.isNotifying else {
+                finishUpload(error ?? TransportError.notConnected)
+                return
+            }
+            upload.transfer.subscribed()
+            pumpUpload()
+            return
+        }
         if characteristic === controlChar {
             guard error == nil, characteristic.isNotifying else {
                 failConnectIfPending(error ?? TransportError.notConnected)
@@ -817,6 +841,19 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic === otaChar, let upload {
+            do {
+                if let error { throw error }
+                let ack = try upload.transfer.accept(characteristic.value ?? Data())
+                if ack.finished { finishUpload() }
+                else {
+                    upload.timer.schedule(deadline: .now() + 20)
+                    Task { @MainActor in upload.progress(ack.progress) }
+                    pumpUpload()
+                }
+            } catch { finishUpload(error) }
+            return
+        }
         if characteristic === controlChar {
             if let value = characteristic.value {
                 handleControlData(value)
@@ -833,6 +870,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     private func failInFlightOps(_ error: Error) {
+        finishUpload(error)
         if let pending = scanPending {
             scanPending = nil
             pending.continuation.resume(throwing: error)
@@ -840,5 +878,97 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         failConnectIfPending(error)
         failReadIfPending(error)
         failRequestIfPending(error)
+    }
+
+    // MARK: - Exclusive firmware upload
+    private struct Upload {
+        let transfer: FirmwareTransfer
+        let timer: DispatchSourceTimer
+        let began: @MainActor () -> Void
+        let progress: @MainActor (Double) -> Void
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    var uploading: Bool {
+        get async { await withCheckedContinuation { done in queue.async { done.resume(returning: self.upload != nil) } } }
+    }
+
+    func cancelFirmware() {
+        queue.async {
+            guard self.upload?.transfer.canCancel == true else { return }
+            self.finishUpload(CancellationError())
+        }
+    }
+
+    func installFirmware(_ image: Data, began: @escaping @MainActor () -> Void, progress: @escaping @MainActor (Double) -> Void) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            queue.async {
+                guard let peripheral = self.peripheral, self.isConnected, peripheral.state == .connected else {
+                    done.resume(throwing: TransportError.notConnected)
+                    return
+                }
+                guard let characteristic = self.otaChar else {
+                    done.resume(throwing: UpdateError("This gauge needs one Wi-Fi firmware update to enable Bluetooth updates."))
+                    return
+                }
+                guard self.upload == nil, self.readPending == nil, self.requestPending == nil else {
+                    done.resume(throwing: UpdateError("Gauge is busy. Try again in a moment."))
+                    return
+                }
+                do {
+                    let length = peripheral.maximumWriteValueLength(for: .withoutResponse)
+                    let transfer = try FirmwareTransfer(image: image, packetSize: length)
+                    let timer = DispatchSource.makeTimerSource(queue: self.queue)
+                    timer.setEventHandler { [weak self, weak transfer] in
+                        guard let self, let transfer, self.upload?.transfer === transfer else { return }
+                        self.finishUpload(TransportError.operationTimeout)
+                    }
+                    self.upload = Upload(transfer: transfer, timer: timer, began: began, progress: progress, continuation: done)
+                    timer.schedule(deadline: .now() + 30)
+                    timer.resume()
+                    peripheral.setNotifyValue(true, for: characteristic)
+                } catch { done.resume(throwing: error) }
+            }
+        }
+    }
+
+    private func finishUpload(_ error: Error? = nil) {
+        guard let upload else { return }
+        self.upload = nil
+        upload.timer.cancel()
+        // The boot slot may already be selected when the final notification
+        // is lost. Let the updater verify the running version on reconnect.
+        // An explicit rejection or malformed ACK must still fail immediately.
+        if !upload.transfer.canCancel, let error, !(error is UpdateError) {
+            upload.continuation.resume()
+            return
+        }
+        if let error {
+            if isConnected, let peripheral, peripheral.state == .connected, let otaChar {
+                if peripheral.canSendWriteWithoutResponse {
+                    peripheral.writeValue(Data([4]), for: otaChar, type: .withoutResponse)
+                } else {
+                    // A saturated queue cannot accept ABORT. Detach so the gauge
+                    // can restore its radios without waiting for the idle timeout.
+                    isConnected = false
+                    central.cancelPeripheralConnection(peripheral)
+                }
+            }
+            upload.continuation.resume(throwing: error)
+        } else {
+            upload.continuation.resume()
+        }
+    }
+
+    private func pumpUpload() {
+        guard let upload, let peripheral, peripheral.state == .connected, let otaChar else { return }
+        while peripheral.canSendWriteWithoutResponse, let packet = upload.transfer.nextPacket() {
+            peripheral.writeValue(packet, for: otaChar, type: .withoutResponse)
+            if packet.first == 1 { Task { @MainActor in upload.began() } }
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        if peripheral === self.peripheral { pumpUpload() }
     }
 }

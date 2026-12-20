@@ -62,6 +62,7 @@ object GaugeGatt {
     val status: UUID = UUID.fromString("b6a00002-0000-4000-8000-00000000b6a0")
     val log: UUID = UUID.fromString("b6a00003-0000-4000-8000-00000000b6a0")
     val deviceInfo: UUID = UUID.fromString("b6a00004-0000-4000-8000-00000000b6a0")
+    val ota: UUID = UUID.fromString("b6a00005-0000-4000-8000-00000000b6a0")
     val clientCharacteristicConfig: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 }
 
@@ -320,6 +321,7 @@ class BleTransport(
         Thread(r, "boost-ble").apply { isDaemon = true }
     }.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + bleDispatcher)
+    @Volatile private var otaReplies: Channel<ByteArray>? = null
     private val events = Channel<GattEvent>(Channel.UNLIMITED)
 
     private val mutex = Mutex()
@@ -387,11 +389,12 @@ class BleTransport(
             }
             is GattEvent.ServicesDiscovered -> completeWait("discover", event)
             is GattEvent.MtuChanged -> {
-                if (event.mtu in 23..517) mtu = event.mtu
+                if (event.status == BluetoothGatt.GATT_SUCCESS && event.mtu in 23..517) mtu = event.mtu
                 completeWait("mtu", event)
             }
             is GattEvent.CharacteristicChanged -> {
                 when (event.characteristic.uuid) {
+                    GaugeGatt.ota -> otaReplies?.trySend(event.value)
                     GaugeGatt.control -> handleControlNotify(event.value)
                     else -> Unit
                 }
@@ -448,6 +451,7 @@ class BleTransport(
     }
 
     private fun failAll(message: String) {
+        otaReplies?.close(TransportException(message))
         val failure = TransportException(message)
         pendingWaits.values.forEach { it.resumeWith(Result.failure(failure)) }
         pendingWaits.clear()
@@ -520,6 +524,7 @@ class BleTransport(
             }
 
             runCatching {
+                mtu = 23
                 await("mtu", MTU_TIMEOUT_MS, start = { g.requestMtu(MTU_TARGET) }) {
                     it is GattEvent.MtuChanged
                 }
@@ -687,6 +692,42 @@ class BleTransport(
             it is GattEvent.DescriptorWritten &&
                 it.descriptor.characteristic.uuid == characteristic.uuid &&
                 it.status == BluetoothGatt.GATT_SUCCESS
+        }
+    }
+
+    // The same mutex guards every Control request, status poll and long read.
+    // Keep it for the entire transfer, including notification setup and cleanup.
+    internal suspend fun installFirmware(
+        image: com.boostgauge.app.data.FirmwareImage,
+        progress: (Int) -> Unit,
+    ) = mutex.withLock {
+        withContext(bleDispatcher) {
+            val g = requireGatt()
+            val ota = g.getService(GaugeGatt.service)?.getCharacteristic(GaugeGatt.ota)
+                ?: error("Install a BLE OTA capable version over Wi-Fi first.")
+            enableNotify(ota)
+            val replies = Channel<ByteArray>(4)
+            otaReplies = replies
+            try {
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                transferFirmware(image, mtu, write = { bytes ->
+                    check(g === gatt && linkReady) { "Gauge disconnected" }
+                    await("write:${ota.uuid}", WRITE_TIMEOUT_MS, start = {
+                        val mode = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            g.writeCharacteristic(ota, bytes, mode) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                        } else {
+                            ota.writeType = mode
+                            ota.value = bytes
+                            g.writeCharacteristic(ota)
+                        }
+                    }) { it is GattEvent.CharacteristicWritten && it.status == BluetoothGatt.GATT_SUCCESS }
+                }, receive = { replies.receive() }, progress = progress)
+            } finally {
+                otaReplies = null
+                replies.close()
+                runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+            }
         }
     }
 

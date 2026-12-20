@@ -27,6 +27,30 @@ All characteristic UUIDs share the base `-0000-4000-8000-00000000b6a0`.
 | Status | `b6a00002-0000-4000-8000-00000000b6a0` | Read | Plaintext |
 | Log | `b6a00003-0000-4000-8000-00000000b6a0` | Read (offset long-reads) | **Encrypted** |
 | Device info | `b6a00004-0000-4000-8000-00000000b6a0` | Read | Plaintext |
+| Firmware update (optional) | `b6a00005-0000-4000-8000-00000000b6a0` | Write without response, Notify | Encrypted, bonded, active companion |
+
+### Firmware update
+
+Discover support by characteristic presence. The simulator and older releases omit it.
+This supersedes the Wi-Fi-only decision in the original companion plan. Subscribe
+before writing. All integers are unsigned little-endian 32-bit values. Each opcode
+and reply type is one byte. Write lengths include the opcode.
+
+| Write | Payload after opcode | Gauge action |
+|---|---|---|
+| 1 BEGIN | Image length, 32 raw SHA-256 bytes | Require a fresh two-finger tap within 15 s. Pause Wi-Fi and OBD, open inactive slot, ACK 0. |
+| 2 DATA | Absolute offset, firmware bytes | Require next exact offset. Write and ACK at each 8192-byte boundary and EOF. |
+| 3 END | Empty | Require EOF and matching SHA-256. Validate with ESP-IDF, select slot, report success and restart. |
+| 4 ABORT | Empty | Cancel before commit and restore radios. |
+
+Each notification is five bytes. Type 0 carries the next expected offset,
+type 1 the final size, type 2 an ESP error code. Cap writes at the smaller
+of 244 bytes and the negotiated ATT payload. BEGIN needs at least 37 bytes.
+Split DATA at window boundaries and wait for each ACK before proceeding.
+Wait up to 30 s for initial approval and 20 s per subsequent reply. The
+gauge aborts on disconnect, malformed data, queue overflow or 30 s idle.
+Retry from byte zero. After END, verify the running version after reconnection
+before reporting installation. Keep normal Control polling suspended during OTA.
 
 ### Control
 
