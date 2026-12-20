@@ -76,13 +76,15 @@ Tap the sun or moon at the top right of **Settings** to switch between light and
 
 ### Update the gauge from iOS or Android
 
-Gauges on v1.1.4 or earlier need one Wi-Fi or USB installation of v1.1.5. After that, the companion app can install newer firmware over Bluetooth.
+Gauges on v1.1.4 or earlier need one Wi-Fi or USB installation of v1.1.5. After that, the app can install firmware over Bluetooth from GitHub or a local file.
 
-1. Park with stable power, connect the companion app over Bluetooth and open **Settings → About**. Use **Check for updates** to refresh. The phone uses its own internet connection to fetch a newer release from GitHub and verify the application image against its checksum, project name and version. You can leave the phone on its usual network.
+1. Park with stable power, connect the companion app over Bluetooth and open **Settings → About**. Choose the firmware source.
+   - **Check for updates** fetches a newer release from GitHub using the phone’s internet connection.
+   - **Choose firmware file…** opens the native file picker. Select a trusted `.bin` already on the phone for offline use. To test Bluetooth with the current version, select [boost_gauge.bin](https://github.com/ZiadAbdelati/waveshare-boost-gauge/releases/download/v1.1.5/boost_gauge.bin) on a gauge running v1.1.5. Review the filename, embedded version and size. A downgrade can remove Bluetooth updates.
 2. Choose **Install via Bluetooth**. When prompted, tap the gauge with two fingers and release within one second. You have 15 seconds to approve. Holding both fingers for 2.2 seconds opens the normal settings overlay instead.
 3. Keep the app open and gauge powered until it restarts. The gauge pauses Wi-Fi and OBD during transfer. Reconnect and check the reported firmware version in About if verification does not complete automatically.
 
-If interrupted before validation, retry from the beginning. The previous app stays bootable. The phone checks the GitHub release checksum for integrity. Firmware signing is not enabled, so only approve updates you initiated from a trusted phone.
+If interrupted before validation, retry from the beginning. The previous app stays bootable. For local images the phone checks the ESP32-S3 target, application descriptor, segment boundaries, size, checksum and embedded SHA-256. The GitHub path checks the release checksum. Firmware signing is disabled, so only install files from a trusted source. A matching version after a reinstall cannot distinguish two different builds with the same version.
 
 ### Test the iOS BLE connection
 

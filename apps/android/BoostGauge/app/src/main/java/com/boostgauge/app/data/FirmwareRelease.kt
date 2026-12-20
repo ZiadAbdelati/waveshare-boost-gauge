@@ -1,6 +1,10 @@
 package com.boostgauge.app.data
 
+import java.io.InputStream
 import java.security.MessageDigest
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import okio.source
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -12,6 +16,7 @@ import okhttp3.Request
 private const val MAX_IMAGE = 0x400000
 private const val REPO = "ZiadAbdelati/waveshare-boost-gauge"
 private const val APP = "boost_gauge.bin"
+private val localVersionPattern = Regex("""[A-Za-z0-9][A-Za-z0-9._+-]{0,30}""")
 private val versionPattern = Regex("""v?(\d+)\.(\d+)\.(\d+)""")
 
 private fun version(value: String) = versionPattern.matchEntire(value)
@@ -21,6 +26,75 @@ internal fun newerRelease(tag: String, installed: String): Boolean {
     val current = version(installed)
     version(tag).forEachIndexed { i, n -> if (n != current[i]) return n > current[i] }
     return false
+}
+
+internal fun localDowngrade(tag: String, installed: String): Boolean? =
+    runCatching { newerRelease(installed, tag) }.getOrNull()
+
+internal fun sameFirmwareVersion(tag: String, installed: String): Boolean =
+    runCatching { version(tag) == version(installed) }.getOrElse { tag == installed }
+
+internal class LocalFirmware(val name: String, val tag: String, val image: FirmwareImage)
+
+internal fun readLocalFirmware(name: String, input: InputStream): LocalFirmware {
+    input.source().use { raw ->
+        val buffer = okio.Buffer()
+        var remaining = MAX_IMAGE + 1L
+        while (remaining > 0) {
+            val read = raw.read(buffer, minOf(remaining, 8192))
+            if (read == -1L) break
+            remaining -= read
+        }
+        require(remaining > 0) { "Firmware exceeds the 4 MiB limit" }
+        return validateLocalFirmware(name, buffer.readByteArray())
+    }
+}
+
+internal fun validateLocalFirmware(name: String, image: ByteArray): LocalFirmware {
+    require(name.endsWith(".bin", ignoreCase = true)) { "Choose a firmware .bin file" }
+    require(image.size in 112..MAX_IMAGE) { "Invalid firmware size" }
+    val header = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN)
+    val segments = image[1].toInt()
+    require(image[0] == 0xe9.toByte() && segments in 1..16 &&
+        header.getShort(12).toInt() == 9 && image[23].toInt() == 1) {
+        "Choose a hashed ESP32-S3 application image"
+    }
+
+    var offset = 24
+    var checksum = 0xef
+    repeat(segments) { index ->
+        require(offset <= image.size - 8) { "Truncated firmware segment header" }
+        val length = header.getInt(offset + 4)
+        offset += 8
+        require(length >= 0 && length % 4 == 0 && length <= image.size - offset &&
+            (index != 0 || length >= 256)) { "Invalid firmware segment length" }
+        val end = offset + length
+        while (offset < end) {
+            checksum = checksum xor (image[offset].toInt() and 0xff)
+            offset++
+        }
+    }
+    require(header.getInt(32) == 0xabcd5432.toInt() && firmwareField(image, 80) == "boost_gauge") {
+        "Firmware does not match the gauge"
+    }
+    val tag = firmwareField(image, 48)
+    require(localVersionPattern.matches(tag)) { "Invalid firmware version" }
+    val trailer = offset or 15
+    require(image.size == trailer + 33 && (image[trailer].toInt() and 0xff) == checksum) {
+        "Firmware checksum or length mismatch"
+    }
+    val sha = MessageDigest.getInstance("SHA-256")
+    sha.update(image, 0, trailer + 1)
+    require(sha.digest().contentEquals(image.copyOfRange(trailer + 1, image.size))) {
+        "Firmware image hash mismatch"
+    }
+    return LocalFirmware(name, tag, FirmwareImage(image, sha.digest(image)))
+}
+
+private fun firmwareField(image: ByteArray, start: Int): String {
+    val field = image.decodeToString(start, start + 32)
+    require('\u0000' in field) { "Invalid firmware descriptor" }
+    return field.substringBefore('\u0000')
 }
 
 internal class FirmwareImage(val bytes: ByteArray, val digest: ByteArray)
@@ -46,8 +120,7 @@ internal class FirmwareRelease(val tag: String, val size: Int) {
             "Firmware checksum or size mismatch"
         }
         // ESP-IDF app descriptor follows the 24-byte image and 8-byte segment headers.
-        fun field(start: Int) = image.decodeToString(start, start + 32).substringBefore('\u0000')
-        check(image[0] == 0xe9.toByte() && field(80) == "boost_gauge" && version(field(48)) == version(tag)) {
+        check(image[0] == 0xe9.toByte() && firmwareField(image, 80) == "boost_gauge" && version(firmwareField(image, 48)) == version(tag)) {
             "Firmware does not match the gauge or release"
         }
         return FirmwareImage(image, digest)

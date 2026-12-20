@@ -64,7 +64,7 @@ class BleOtaTest {
 
     @Test fun rebootBeforeFinalReplyLeavesVersionCheckToCaller() = runTest {
         val writes = mutableListOf<Int>()
-        transferFirmware(FirmwareImage(ByteArray(12), ByteArray(32)), 185,
+        val acknowledged = transferFirmware(FirmwareImage(ByteArray(12), ByteArray(32)), 185,
             write = { writes.add(it.first().toInt()) },
             receive = {
                 when (writes.last()) {
@@ -73,6 +73,7 @@ class BleOtaTest {
                     else -> throw TransportException("reboot")
                 }
             }, progress = {})
+        assertFalse(acknowledged)
         assertEquals(listOf(1, 2, 3), writes)
     }
 

@@ -22,6 +22,48 @@ final class FirmwareUpdateTests: XCTestCase {
         XCTAssertThrowsError(try release.validate(image, sums: sums))
     }
 
+    func testLocalFirmwareImageValidation() throws {
+        var image = Data(repeating: 0, count: 304)
+        image[0] = 0xe9
+        image[1] = 1
+        image[12] = 9
+        image[23] = 1
+        image[29] = 1  // 256-byte first segment.
+        image[32..<36] = Data([0x32, 0x54, 0xcd, 0xab])
+        image[48..<53] = Data("7.8.9".utf8)
+        image[80..<91] = Data("boost_gauge".utf8)
+
+        func seal(_ bytes: Data) -> Data {
+            var sealed = bytes
+            sealed[303] = sealed[32..<288].reduce(0xef, ^)
+            return sealed + Data(SHA256.hash(data: sealed))
+        }
+        var developmentImage = image
+        let developmentVersion = "v7.7.4-9-gd095db6-dirty"
+        developmentImage[48..<(48 + developmentVersion.utf8.count)] = Data(developmentVersion.utf8)
+        XCTAssertEqual(try LocalFirmware.validate(seal(developmentImage)), developmentVersion)
+        XCTAssertTrue(GaugeRelease.versionsMatch(developmentVersion, developmentVersion))
+        XCTAssertFalse(GaugeRelease.versionsMatch(developmentVersion, "v7.7.4"))
+        XCTAssertTrue(GaugeRelease.versionsMatch("v7.8.9", "7.8.9"))
+        XCTAssertFalse(GaugeRelease(tag_name: developmentVersion, assets: []).newer(than: "7.7.0"))
+        let valid = seal(image)
+        XCTAssertEqual(try LocalFirmware.validate(valid), "7.8.9")
+        for index in [0, 1, 12, 23, 28, 32, 48, 80] {
+            var invalid = image
+            invalid[index] ^= 0xff
+            XCTAssertThrowsError(try LocalFirmware.validate(seal(invalid)), "offset \(index)")
+        }
+        var corrupt = valid
+        corrupt[242] ^= 1
+        XCTAssertThrowsError(try LocalFirmware.validate(corrupt))
+        corrupt = valid
+        corrupt[335] ^= 1
+        XCTAssertThrowsError(try LocalFirmware.validate(corrupt))
+        XCTAssertThrowsError(try LocalFirmware.validate(valid.dropLast()))
+        XCTAssertThrowsError(try LocalFirmware.validate(valid + Data([0])))
+        XCTAssertThrowsError(try LocalFirmware.validate(Data(count: LocalFirmware.maxSize + 1)))
+    }
+
     func testWindowedTransfer() throws {
         let image = Data((0..<8193).map { UInt8(truncatingIfNeeded: $0) })
         XCTAssertThrowsError(try FirmwareTransfer(image: image, packetSize: 36))

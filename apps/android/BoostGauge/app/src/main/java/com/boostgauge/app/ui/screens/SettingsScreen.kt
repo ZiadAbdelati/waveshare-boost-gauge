@@ -4,6 +4,9 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import com.boostgauge.app.ui.viewmodels.FirmwareViewModel
+import com.boostgauge.app.data.localDowngrade
+import com.boostgauge.app.data.sameFirmwareVersion
+import com.boostgauge.app.data.newerRelease
 import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
@@ -165,7 +168,9 @@ fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
     }
     val connectedStatus = status.takeIf { connectionStatus == ConnectionStatus.Connected }
     LaunchedEffect(page) {
-        if (page == SettingsPage.About && update.release == null) updater.checkLatest(connectedStatus?.firmwareVersion)
+        if (page == SettingsPage.About && update.release == null && update.local == null) {
+            updater.checkLatest(connectedStatus?.firmwareVersion)
+        }
     }
     if (update.installing) {
         val view = androidx.compose.ui.platform.LocalView.current
@@ -1405,6 +1410,42 @@ private fun AboutSection(
 ) {
     val update by updater.state.collectAsState()
     val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) updater.selectFile(context.contentResolver, uri)
+    }
+    val local = update.local
+    val connectedVersion = status?.firmwareVersion?.takeIf { it.isNotBlank() }
+    val downgrade = local?.let { file ->
+        connectedVersion?.let { localDowngrade(file.tag, it) }
+    }
+    var confirmLocal by remember(local, connectedVersion) { mutableStateOf(false) }
+    if (confirmLocal && local != null && connectedVersion != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmLocal = false },
+            title = {
+                Text(if (sameFirmwareVersion(local.tag, connectedVersion)) "Reinstall firmware?" else "Install firmware file?")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${local.name} · ${local.tag} · ${local.image.bytes.size} bytes")
+                    Text("Install only firmware from a source you trust. This file has not been verified against a published release.")
+                    when (downgrade) {
+                        true -> Text("Downgrading from $connectedVersion to ${local.tag} may remove Bluetooth updates. Future updates may require Wi-Fi or USB.")
+                        null -> Text("Cannot determine version order for $connectedVersion and ${local.tag}. Installing this file may remove Bluetooth updates. Future updates may require Wi-Fi or USB.")
+                        false -> Unit
+                    }
+                    Text("Park first. Wi-Fi and OBD pause during installation.")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLocal = false
+                    updater.install(container, local, connectedVersion)
+                }, enabled = !update.busy) { Text("Install via Bluetooth") }
+            },
+            dismissButton = { TextButton(onClick = { confirmLocal = false }) { Text("Cancel") } },
+        )
+    }
     val appVersion = try {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
         "${info.versionName} (${info.longVersionCode})"
@@ -1432,8 +1473,8 @@ private fun AboutSection(
                 Text("Firmware", style = BoostMetric, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(firmware, style = BoostMetricValue, color = MaterialTheme.colorScheme.onSurface)
             }
-            update.release?.let { release ->
-                val newer = status?.let { runCatching { com.boostgauge.app.data.newerRelease(release.tag, firmware) }.getOrNull() }
+            update.release?.takeIf { local == null }?.let { release ->
+                val newer = status?.let { runCatching { newerRelease(release.tag, firmware) }.getOrNull() }
                 Text(when (newer) {
                     true -> "Available on GitHub · ${release.tag}"
                     false -> "Up to date · latest release ${release.tag}"
@@ -1452,10 +1493,23 @@ private fun AboutSection(
                     }
                 }
             }
-            if (update.message.isNotEmpty()) Text(update.message, style = BoostFootnote)
-            TextButton(onClick = { updater.checkLatest(status?.firmwareVersion) }, enabled = !update.busy) {
-                Text("Check for updates")
+            if (local == null) {
+                TextButton(onClick = { updater.checkLatest(connectedVersion) }, enabled = !update.busy) {
+                    Text("Check for updates")
+                }
             }
+            TextButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !update.installing && !update.readingFile) {
+                Text("Choose firmware file…")
+            }
+            local?.let { file ->
+                Text("${file.name} · ${file.tag} · ${file.image.bytes.size} bytes")
+                if (connectedVersion == null) Text("Connect a gauge with a known version to install.", style = BoostFootnote)
+                Button(onClick = { confirmLocal = true }, enabled = !update.busy && connectedVersion != null) {
+                    Text("Install via Bluetooth")
+                }
+                TextButton(onClick = updater::clearFile, enabled = !update.busy) { Text("Clear firmware file") }
+            }
+            if (update.message.isNotEmpty()) Text(update.message, style = BoostFootnote)
         }
     }
 }

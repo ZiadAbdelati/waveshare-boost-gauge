@@ -886,7 +886,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         let timer: DispatchSourceTimer
         let began: @MainActor () -> Void
         let progress: @MainActor (Double) -> Void
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: CheckedContinuation<Bool, Error>
     }
 
     var uploading: Bool {
@@ -900,8 +900,8 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         }
     }
 
-    func installFirmware(_ image: Data, began: @escaping @MainActor () -> Void, progress: @escaping @MainActor (Double) -> Void) async throws {
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+    func installFirmware(_ image: Data, began: @escaping @MainActor () -> Void, progress: @escaping @MainActor (Double) -> Void) async throws -> Bool {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Bool, Error>) in
             queue.async {
                 guard let peripheral = self.peripheral, self.isConnected, peripheral.state == .connected else {
                     done.resume(throwing: TransportError.notConnected)
@@ -940,7 +940,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         // is lost. Let the updater verify the running version on reconnect.
         // An explicit rejection or malformed ACK must still fail immediately.
         if !upload.transfer.canCancel, let error, !(error is UpdateError) {
-            upload.continuation.resume()
+            upload.continuation.resume(returning: false)
             return
         }
         if let error {
@@ -956,7 +956,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
             }
             upload.continuation.resume(throwing: error)
         } else {
-            upload.continuation.resume()
+            upload.continuation.resume(returning: true)
         }
     }
 

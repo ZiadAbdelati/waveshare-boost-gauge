@@ -6,6 +6,65 @@ struct UpdateError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+struct LocalFirmware {
+    static let maxSize = 4_194_304
+    let filename: String
+    let version: String
+    let image: Data
+
+    static func read(_ url: URL) throws -> Self {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<Self, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { file in
+            result = Result {
+                guard file.pathExtension.lowercased() == "bin",
+                      try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw UpdateError("Choose a firmware .bin file.")
+                }
+                let handle = try FileHandle(forReadingFrom: file)
+                defer { try? handle.close() }
+                let image = try handle.read(upToCount: maxSize + 1) ?? Data()
+                return Self(filename: url.lastPathComponent, version: try validate(image), image: image)
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw UpdateError("Couldn’t read the firmware file.") }
+        return try result.get()
+    }
+
+    static func validate(_ data: Data) throws -> String {
+        let invalid = UpdateError("Choose a complete ESP32-S3 Boost Gauge application image.")
+        guard (288...maxSize).contains(data.count) else {
+            throw UpdateError("Firmware is incomplete or exceeds the 4 MiB update slot.")
+        }
+        // Use offsets relative to the file, even if the caller supplies a Data slice.
+        let image = Data(data)
+        guard image[0] == 0xe9, (1...16).contains(image[1]), image[12] == 9, image[13] == 0,
+              image[23] == 1, image[32..<36].elementsEqual([0x32, 0x54, 0xcd, 0xab]),
+              let version = GaugeRelease.imageVersion(image),
+              version.range(of: #"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,30}\z"#, options: .regularExpression) != nil
+        else { throw invalid }
+        var cursor = 24
+        var checksum: UInt8 = 0xef
+        for segment in 0..<Int(image[1]) {
+            guard cursor + 8 <= image.count else { throw invalid }
+            let length = (0..<4).reduce(0) { $0 | (Int(image[cursor + 4 + $1]) << (8 * $1)) }
+            cursor += 8
+            guard length % 4 == 0, length <= image.count - cursor,
+                  segment != 0 || length >= 256 else { throw invalid }
+            for byte in image[cursor..<(cursor + length)] { checksum ^= byte }
+            cursor += length
+        }
+        let checksumOffset = cursor | 15
+        guard image.count == checksumOffset + 33, image[checksumOffset] == checksum,
+              SHA256.hash(data: image.prefix(checksumOffset + 1))
+                .elementsEqual(image.suffix(32)) else { throw invalid }
+        return version
+    }
+}
+
 struct GaugeRelease: Decodable {
     struct Asset: Decodable {
         let name: String
@@ -22,6 +81,22 @@ struct GaugeRelease: Decodable {
         guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) && Int($0) != nil })
         else { return nil }
         return parts.compactMap { Int($0) }
+    }
+
+    static func versionsMatch(_ lhs: String, _ rhs: String) -> Bool {
+        if let left = version(lhs), let right = version(rhs) { return left == right }
+        return lhs == rhs
+    }
+
+    static func imageVersion(_ image: Data) -> String? {
+        guard image.count >= 112, image[0] == 0xe9 else { return nil }
+        func field(_ range: Range<Int>) -> String? {
+            let bytes = image[range]
+            guard let end = bytes.firstIndex(of: 0) else { return nil }
+            return String(bytes: bytes[..<end], encoding: .utf8)
+        }
+        guard field(80..<112) == "boost_gauge" else { return nil }
+        return field(48..<80)
     }
 
     func newer(than installed: String) -> Bool {
@@ -73,10 +148,8 @@ struct GaugeRelease: Decodable {
         }
         // ESP-IDF app descriptor after image and first segment headers.
         guard entries == [hash],
-              image.count >= 112, image[0] == 0xe9,
-              image[80..<112].prefix(while: { $0 != 0 }).elementsEqual("boost_gauge".utf8),
-              let version = Self.version(tag_name),
-              Self.version(String(decoding: image[48..<80].prefix(while: { $0 != 0 }), as: UTF8.self)) == version
+              let embedded = Self.imageVersion(image),
+              let version = Self.version(tag_name), Self.version(embedded) == version
         else { throw UpdateError("Firmware checksum, model or version mismatch. Installation blocked.") }
     }
 }

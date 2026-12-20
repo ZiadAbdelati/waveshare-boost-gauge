@@ -137,6 +137,12 @@ compatible version it downloads `boost_gauge.bin` and `SHA256SUMS`, checks the
 digest, project and version, then offers **Install via Bluetooth**. Older gauges
 need one Wi-Fi firmware update first.
 
+To install a local image, open **Settings → About → Choose firmware file…**.
+Choose a trusted Boost Gauge application `.bin`. Files already on the phone work
+offline. Review the version and size before confirming. Selecting the same
+version allows a reinstall. Older versions may require Wi-Fi for future updates.
+**Clear firmware file** returns to the GitHub release.
+
 Park and keep the gauge powered. After confirming on the phone, wait for the
 prompt and briefly tap the gauge with two fingers within 15 seconds. Keep the
 app open. Progress reflects acknowledged bytes. You can cancel before final

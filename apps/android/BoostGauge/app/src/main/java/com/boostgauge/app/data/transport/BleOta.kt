@@ -14,7 +14,7 @@ internal suspend fun transferFirmware(
     write: suspend (ByteArray) -> Unit,
     receive: suspend () -> ByteArray,
     progress: (Int) -> Unit,
-) {
+): Boolean {
     val capacity = minOf(244, mtu - 3)
     check(capacity >= 37) { "Bluetooth packet size too small. Reconnect and retry." }
     fun packet(type: Byte, position: Int, length: Int) =
@@ -51,8 +51,9 @@ internal suspend fun transferFirmware(
         try {
             write(byteArrayOf(3))
             expect(1, size)
+            return true
         } catch (_: TransportException) {
-            return
+            return false
         }
     } catch (failure: Exception) {
         withContext(NonCancellable) {

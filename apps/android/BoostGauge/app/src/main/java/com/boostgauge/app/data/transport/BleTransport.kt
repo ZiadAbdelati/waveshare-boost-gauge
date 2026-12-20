@@ -349,6 +349,8 @@ class BleTransport(
     override val statusLine: StateFlow<String?> = _statusLine.asStateFlow()
 
     private val _linkUp = MutableStateFlow(false)
+    private val _linkGeneration = MutableStateFlow(0L)
+    internal val linkGeneration = _linkGeneration.asStateFlow()
 
     /** True while the GATT link is established (see BleGaugeTransport.linkUp). */
     override val linkUp: StateFlow<Boolean> = _linkUp.asStateFlow()
@@ -548,6 +550,7 @@ class BleTransport(
             enableNotifyWithStaleBondRecovery(device, control)
             linkReady = true
             _linkUp.value = true
+            _linkGeneration.value += 1
             startStatusPoll()
         } catch (error: Throwable) {
             // A failed or aborted connect must release the freshly created gatt
