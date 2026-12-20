@@ -79,7 +79,7 @@ Tap the sun or moon at the top right of **Settings** to switch between light and
 Gauges on v1.1.4 or earlier need one Wi-Fi or USB installation of v1.1.5. After that, the companion app can install newer firmware over Bluetooth.
 
 1. Park with stable power, connect the companion app over Bluetooth and open **Settings → About**. Use **Check for updates** to refresh. The phone uses its own internet connection to fetch a newer release from GitHub and verify the application image against its checksum, project name and version. You can leave the phone on its usual network.
-2. Choose **Install via Bluetooth**. When prompted, tap the gauge with two fingers and release within one second. You have 15 seconds to approve. Holding both fingers for three seconds opens the normal settings overlay instead.
+2. Choose **Install via Bluetooth**. When prompted, tap the gauge with two fingers and release within one second. You have 15 seconds to approve. Holding both fingers for 2.2 seconds opens the normal settings overlay instead.
 3. Keep the app open and gauge powered until it restarts. The gauge pauses Wi-Fi and OBD during transfer. Reconnect and check the reported firmware version in About if verification does not complete automatically.
 
 If interrupted before validation, retry from the beginning. The previous app stays bootable. The phone checks the GitHub release checksum for integrity. Firmware signing is not enabled, so only approve updates you initiated from a trusted phone.
