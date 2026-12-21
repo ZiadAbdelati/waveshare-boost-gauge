@@ -207,6 +207,8 @@ final class AppSession: ObservableObject {
     private var scanner: BleTransport?
     private var bleLinkTask: Task<Void, Never>?
     private var bleAutoReconnectTask: Task<Void, Never>?
+    private var bleAutoReconnectID: UUID?
+    private var bleAutoReconnectCandidate: (any BLELinkTransport)?
     private var httpMonitor: HTTPConnectionMonitor?
     private var statusContinuation: AsyncStream<Result<Data, Error>>.Continuation?
     private var statusContinuationToken = 0
@@ -419,7 +421,7 @@ final class AppSession: ObservableObject {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), url.scheme != nil else { return false }
         httpMonitor?.stop()
-        bleAutoReconnectTask?.cancel()
+        stopBLEReconnectLoop()
         reconnectAttempt = nil
         transport?.disconnect()
         transport = HttpTransport(baseURL: url)
@@ -441,7 +443,7 @@ final class AppSession: ObservableObject {
     /// during reconnect churn). Callers are SettingsView's `@MainActor` tasks.
     @MainActor
     func scanBLE() async throws -> [BleDevice] {
-        bleAutoReconnectTask?.cancel()
+        stopBLEReconnectLoop()
         scanner?.disconnect()
         let newScanner = BleTransport()
         scanner = newScanner
@@ -463,8 +465,7 @@ final class AppSession: ObservableObject {
     func connectBLE(to device: BleDevice) async throws -> BleDeviceInfo? {
         guard let scanner else { throw TransportError.notConnected }
         httpMonitor?.stop()
-        bleAutoReconnectTask?.cancel()
-        bleAutoReconnectTask = nil
+        stopBLEReconnectLoop()
         reconnectAttempt = nil
         stopBleLinkMonitoring()
         transport?.disconnect()
@@ -511,8 +512,7 @@ final class AppSession: ObservableObject {
         }
         let name = blePeerName ?? "BoostGauge"
         httpMonitor?.stop()
-        bleAutoReconnectTask?.cancel()
-        bleAutoReconnectTask = nil
+        stopBLEReconnectLoop()
         reconnectAttempt = nil
         stopBleLinkMonitoring()
         transport?.disconnect()
@@ -539,6 +539,14 @@ final class AppSession: ObservableObject {
         return info
     }
 
+    private func stopBLEReconnectLoop() {
+        bleAutoReconnectID = nil
+        bleAutoReconnectTask?.cancel()
+        bleAutoReconnectTask = nil
+        bleAutoReconnectCandidate?.disconnect()
+        bleAutoReconnectCandidate = nil
+    }
+
     /// Indefinite auto-reconnect with exponential backoff
     /// (1→2→5→10→30→60 s, capped, resetting on connect) — mirrors Android's
     /// GaugeRepository loop. Runs at launch when a BLE peer is persisted, and
@@ -562,59 +570,58 @@ final class AppSession: ObservableObject {
         let savedName = blePeerName ?? "BoostGauge"
         connectionState = .connecting
         reconnectAttempt = 1
+        let loopID = UUID()
+        bleAutoReconnectID = loopID
         bleAutoReconnectTask = Task { [weak self] in
-            // Every exit — success, cancellation, deinit — must clear the
-            // stored reference or a cancelled loop blocks a future loop.
-            defer { self?.bleAutoReconnectTask = nil }
+            defer {
+                if let self, self.bleAutoReconnectID == loopID {
+                    self.bleAutoReconnectID = nil
+                    self.bleAutoReconnectTask = nil
+                }
+            }
             var attempt = 1
-            var lastCandidate: (any BLELinkTransport)?
             while !Task.isCancelled {
-                guard let self else { return }
-                // Loop-top health guard: if a healthy link already exists (a
-                // concurrent publish, a restored session, or a previous attempt
-                // whose session actually came up), publish `.connected` and stop
-                // within this tick — never keep counting attempts over a live
-                // link (observed: "Reconnecting… (attempt 12)" while the board
-                // reported the phone connected and wrote status for 18 min).
+                guard let self, self.bleAutoReconnectID == loopID else { return }
                 if let healthy = self.transport as? any BLELinkTransport, healthy.isConnected {
                     self.adoptReconnected(healthy, fallbackName: savedName)
                     return
                 }
-                if let previous = lastCandidate, previous.isConnected {
+                if let previous = self.bleAutoReconnectCandidate, previous.isConnected {
                     self.adoptReconnected(previous, fallbackName: savedName)
                     return
                 }
-                // A genuinely dead previous attempt gets torn down before the
-                // next connect; an in-progress one is left alone.
-                lastCandidate?.disconnect()
+                self.bleAutoReconnectCandidate?.disconnect()
+                self.bleAutoReconnectCandidate = nil
                 self.connectionState = .connecting
                 self.reconnectAttempt = attempt
                 try? await Task.sleep(nanoseconds: BLEBackoff.delayNs(forAttempt: attempt))
-                guard !Task.isCancelled else { return }
+                guard self.bleAutoReconnectID == loopID else { return }
                 let candidate = self.bleTransportFactory()
-                lastCandidate = candidate
+                self.bleAutoReconnectCandidate = candidate
                 do {
-                    try await candidate.connect(toSavedIdentifier: identifier, name: savedName)
-                } catch {
-                    // The transport is the source of truth, not connect()'s
-                    // error: an established session must be adopted even when
-                    // the connect threw (CoreBluetooth can complete a link
-                    // while our pending timeout already fired).
-                    guard !candidate.isConnected else {
-                        self.adoptReconnected(candidate, fallbackName: savedName)
-                        return
+                    if attempt > 1, let ble = candidate as? BleTransport {
+                        try await ble.connectAfterDiscovery(identifier: identifier)
+                    } else {
+                        try await candidate.connect(toSavedIdentifier: identifier, name: savedName)
                     }
-                    guard self.kind == .ble, !Task.isCancelled else { return }
-                    attempt += 1
-                    self.reconnectAttempt = attempt
-                    continue
+                } catch {
+                    // CoreBluetooth can complete a link after a connect timeout.
+                    // Check liveness only after validating the loop's ownership.
                 }
-                guard !Task.isCancelled, self.kind == .ble, self.transport == nil else {
-                    candidate.disconnect()
+                guard self.bleAutoReconnectID == loopID else { return }
+                guard self.kind == .ble, self.transport == nil else {
+                    if self.transportID != ObjectIdentifier(candidate) {
+                        candidate.disconnect()
+                    }
+                    self.bleAutoReconnectCandidate = nil
                     return
                 }
-                self.adoptReconnected(candidate, fallbackName: savedName)
-                return
+                if candidate.isConnected {
+                    self.adoptReconnected(candidate, fallbackName: savedName)
+                    return
+                }
+                attempt += 1
+                self.reconnectAttempt = attempt
             }
         }
     }
@@ -624,6 +631,11 @@ final class AppSession: ObservableObject {
     /// transition on a slow `readDeviceInfo`).
     @MainActor
     private func adoptReconnected(_ candidate: any BLELinkTransport, fallbackName: String) {
+        // Release loop ownership before publishing so link loss can start a
+        // replacement loop without the old task clearing it on exit.
+        bleAutoReconnectID = nil
+        bleAutoReconnectTask = nil
+        bleAutoReconnectCandidate = nil
         transport = candidate
         connectionState = .connected
         reconnectAttempt = nil
@@ -686,7 +698,7 @@ final class AppSession: ObservableObject {
             for await up in stream {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self, self.kind == .ble, self.transportID == id else { return }
+                    guard !Task.isCancelled, let self, self.kind == .ble, self.transportID == id else { return }
                     if up {
                         self.connectionState = .connected
                     } else {
@@ -726,8 +738,7 @@ final class AppSession: ObservableObject {
     }
 
     func disconnectBLE() {
-        bleAutoReconnectTask?.cancel()
-        bleAutoReconnectTask = nil
+        stopBLEReconnectLoop()
         stopBleLinkMonitoring()
         httpMonitor?.stop()
         transport?.disconnect()

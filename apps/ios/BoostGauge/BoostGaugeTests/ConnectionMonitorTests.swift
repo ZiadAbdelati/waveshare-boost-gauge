@@ -264,6 +264,76 @@ final class AppSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testCancelledReconnectCannotPublishOrReleaseReplacementLoop() async throws {
+        let defaults = makeDefaults()
+        defaults.set(AppSession.Kind.ble.rawValue, forKey: "transport.kind")
+        defaults.set(UUID().uuidString, forKey: "transport.blePeerID")
+        let cancelled = FakeBleLinkTransport(failsUntil: 1, blockAt: 1)
+        let replacement = FakeBleLinkTransport(failsUntil: 0, blockAt: 1)
+        var factoryCalls = 0
+        let session = AppSession(defaults: defaults, bleTransportFactory: {
+            factoryCalls += 1
+            return factoryCalls == 1 ? cancelled : replacement
+        })
+        defer {
+            cancelled.releaseBlockedConnect()
+            replacement.releaseBlockedConnect()
+            session.disconnectBLE()
+        }
+
+        session.startConnectionMonitoring()
+        try await waitForReconnect { cancelled.isWaitingAtGate }
+        session.disconnectBLE()
+        XCTAssertEqual(cancelled.disconnectCalls, 1)
+        session.startConnectionMonitoring()
+        try await waitForReconnect { replacement.isWaitingAtGate }
+
+        cancelled.reportHealthy()
+        cancelled.releaseBlockedConnect()
+        await Task.yield()
+        session.startConnectionMonitoring()
+        try await Task.sleep(nanoseconds: BLEBackoff.delayNs(forAttempt: 1) + 200_000_000)
+        XCTAssertEqual(factoryCalls, 2)
+        XCTAssertNil(session.transport)
+        XCTAssertEqual(session.reconnectAttempt, 1)
+        replacement.releaseBlockedConnect()
+        try await waitForReconnect { session.connectionState == .connected }
+        XCTAssertTrue(session.transport === replacement)
+        XCTAssertNil(session.reconnectAttempt)
+        XCTAssertEqual(factoryCalls, 2)
+    }
+
+    @MainActor
+    func testReconnectRestartsWhenPublishedLinkIsAlreadyDownAtMonitoring() async throws {
+        let defaults = makeDefaults()
+        defaults.set(AppSession.Kind.ble.rawValue, forKey: "transport.kind")
+        defaults.set(UUID().uuidString, forKey: "transport.blePeerID")
+        let first = FakeBleLinkTransport(failsUntil: 0, dropsAtMonitoring: true)
+        let restored = FakeBleLinkTransport(failsUntil: 0)
+        var factoryCalls = 0
+        let session = AppSession(defaults: defaults, bleTransportFactory: {
+            factoryCalls += 1
+            return factoryCalls == 1 ? first : restored
+        })
+        defer { session.disconnectBLE() }
+
+        session.startConnectionMonitoring()
+        try await waitForReconnect { session.transport === restored }
+        XCTAssertEqual(session.connectionState, .connected)
+        XCTAssertNil(session.reconnectAttempt)
+        XCTAssertEqual(factoryCalls, 2)
+    }
+
+    @MainActor
+    private func waitForReconnect(_ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(4)
+        while !condition(), Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(condition())
+    }
+
+    @MainActor
     func testFirmwareRebootWithoutDisconnectCallback() async throws {
         let defaults = makeDefaults()
         let peer = UUID().uuidString
@@ -446,6 +516,7 @@ final class FakeBleLinkTransport: BLELinkTransport {
     private let queue = DispatchQueue(label: "fake.blelink")
     private let failsUntil: Int
     private let blockAt: Int?
+    private let dropsAtMonitoring: Bool
     private var connectGate: CheckedContinuation<Void, Never>?
     private var linkCont: AsyncStream<Bool>.Continuation?
     private var attempts = 0
@@ -455,9 +526,10 @@ final class FakeBleLinkTransport: BLELinkTransport {
     private var connected = false
     var isConnected: Bool { queue.sync { connected } }
 
-    init(failsUntil: Int, blockAt: Int? = nil) {
+    init(failsUntil: Int, blockAt: Int? = nil, dropsAtMonitoring: Bool = false) {
         self.failsUntil = failsUntil
         self.blockAt = blockAt
+        self.dropsAtMonitoring = dropsAtMonitoring
     }
 
     func connect(toSavedIdentifier identifier: UUID, name: String) async throws {
@@ -495,6 +567,7 @@ final class FakeBleLinkTransport: BLELinkTransport {
     func linkStateStream() -> AsyncStream<Bool> {
         AsyncStream { continuation in
             queue.async {
+                if self.dropsAtMonitoring { self.connected = false }
                 continuation.yield(self.connected)
                 self.linkCont = continuation
             }

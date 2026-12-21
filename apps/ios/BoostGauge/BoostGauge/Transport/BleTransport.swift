@@ -131,7 +131,6 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     private var controlNotifyEnabled = false
     private var lastStatusData: Data?
 
-    private var isPoweredOn = false
     private var powerPending: PowerPending?
     private var scanPending: ScanPending?
     private var connectPending: ConnectPending?
@@ -214,20 +213,31 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
 
     // MARK: - Public API
 
+    private var scanTarget: UUID?
+
     func scan(duration: TimeInterval = 6) async throws -> [BleDevice] {
+        try await scan(duration: duration, target: nil)
+    }
+
+    private func scan(duration: TimeInterval, target: UUID?) async throws -> [BleDevice] {
         try await waitForPower()
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
+                guard let central = self.central else {
+                    continuation.resume(throwing: TransportError.notConnected)
+                    return
+                }
                 guard self.scanPending == nil else {
                     continuation.resume(throwing: TransportError.busy)
                     return
                 }
                 self.scannedPeripherals.removeAll()
                 self.scannedRSSI.removeAll()
-                self.central.stopScan()
+                central.stopScan()
                 let pending = ScanPending(continuation: continuation)
                 self.scanPending = pending
-                self.central.scanForPeripherals(
+                self.scanTarget = target
+                central.scanForPeripherals(
                     withServices: [Self.serviceUUID],
                     options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
                 )
@@ -241,12 +251,15 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func connect(to device: BleDevice) async throws {
-        guard let peripheral = scannedPeripherals[device.identifier] else {
-            throw TransportError.deviceNotFound
-        }
         try await waitForPower()
+        try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
+                guard let central = self.central,
+                      let peripheral = self.scannedPeripherals[device.identifier] else {
+                    continuation.resume(throwing: TransportError.deviceNotFound)
+                    return
+                }
                 guard self.connectPending == nil else {
                     continuation.resume(throwing: TransportError.busy)
                     return
@@ -256,7 +269,13 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
                 self.controlNotifyEnabled = false
                 let pending = ConnectPending(continuation)
                 self.connectPending = pending
-                self.central.connect(peripheral, options: nil)
+                NSLog("[BLE] Connect %@ from peripheral state %ld", device.identifier.uuidString,
+                      peripheral.state.rawValue)
+                if peripheral.state == .connected {
+                    peripheral.discoverServices([Self.serviceUUID])
+                } else {
+                    central.connect(peripheral, options: nil)
+                }
                 let timeout = DispatchWorkItem { [weak self, weak pending] in
                     guard let self, let pending, self.connectPending === pending else { return }
                     self.failConnectIfPending(TransportError.connectTimeout)
@@ -273,7 +292,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         let device = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<BleDevice, Error>) in
             queue.async {
-                guard let peripheral = self.central.retrievePeripherals(withIdentifiers: [identifier]).first else {
+                guard let peripheral = self.central?.retrievePeripherals(withIdentifiers: [identifier]).first else {
                     continuation.resume(throwing: TransportError.deviceNotFound)
                     return
                 }
@@ -289,6 +308,18 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         try await connect(to: device)
     }
 
+    /// After a timed-out cached connection, refresh the peer from its
+    /// advertisement. Only the remembered UUID can satisfy the scan.
+    func connectAfterDiscovery(identifier: UUID) async throws {
+        let discovered = try await scan(duration: 5, target: identifier)
+        try Task.checkCancellation()
+        if let device = discovered.first(where: { $0.identifier == identifier }) {
+            try await connect(to: device)
+        } else {
+            try await connect(toSavedIdentifier: identifier, name: "BoostGauge")
+        }
+    }
+
     /// Whether `disconnect()` must call `cancelPeripheralConnection`. Always
     /// true while a peripheral is known: CoreBluetooth can hold a connection the
     /// transport has already forgotten — a connect timeout that raced a
@@ -301,27 +332,33 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func disconnect() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.central?.stopScan()
+        queue.async {
+            guard let central = self.central else { return }
+            central.stopScan()
             let wasConnected = self.isConnected
-            // Full teardown: cancel whenever a peripheral is known at all, even
-            // if the app believes the link is already down (see
-            // `shouldCancelConnection`). The board only resumes advertising
-            // after the central's detach lands.
-            if let peripheral = self.peripheral {
-                self.central.cancelPeripheralConnection(peripheral)
-            }
             self.isConnected = false
             self.controlNotifyEnabled = false
-            // The link is marked down first so draining waiters fails each
-            // continuation without issuing any more ATT writes.
+            if let peripheral = self.peripheral {
+                peripheral.delegate = nil
+                central.cancelPeripheralConnection(peripheral)
+            }
+            // The OTA verifier still holds the pre-reboot transport. Release
+            // its manager now so it cannot own the restoration ID or cancel
+            // the replacement when the verifier eventually releases it.
+            self.peripheral = nil
+            central.delegate = nil
+            self.central = nil
+            self.scannedPeripherals.removeAll()
+            self.scannedRSSI.removeAll()
+            self.controlChar = nil
+            self.statusChar = nil
+            self.logChar = nil
+            self.deviceInfoChar = nil
+            self.otaChar = nil
             self.failInFlightOps(TransportError.notConnected)
             self.framer.clearBuffer()
             self.lastStatusData = nil
-            if wasConnected {
-                self.linkCont?.yield(false)
-            }
+            if wasConnected { self.linkCont?.yield(false) }
         }
     }
 
@@ -578,13 +615,17 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     // MARK: - Internal helpers
 
     private func waitForPower() async throws {
-        if isPoweredOn { return }
-        if central.state == .poweredOff || central.state == .unsupported || central.state == .unauthorized {
-            throw TransportError.bluetoothUnavailable
-        }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
-                if self.isPoweredOn {
+                guard let central = self.central else {
+                    continuation.resume(throwing: TransportError.notConnected)
+                    return
+                }
+                if central.state == .poweredOff || central.state == .unsupported || central.state == .unauthorized {
+                    continuation.resume(throwing: TransportError.bluetoothUnavailable)
+                    return
+                }
+                if central.state == .poweredOn {
                     continuation.resume()
                     return
                 }
@@ -633,6 +674,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     private func finishScan() {
         guard let pending = scanPending else { return }
         scanPending = nil
+        scanTarget = nil
         central.stopScan()
         let discovered = scannedPeripherals.values.map { peripheral in
             BleDevice(
@@ -647,8 +689,9 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     private func failConnectIfPending(_ error: Error) {
         guard let pending = connectPending else { return }
         connectPending = nil
+        NSLog("[BLE] Connect setup failed: %@", String(describing: error))
         if let peripheral {
-            central.cancelPeripheralConnection(peripheral)
+            central?.cancelPeripheralConnection(peripheral)
         }
         pending.continuation.resume(throwing: error)
     }
@@ -718,6 +761,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     // MARK: - CBCentralManagerDelegate
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        guard central === self.central else { return }
         let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
         for peripheral in restored {
             scannedPeripherals[peripheral.identifier] = peripheral
@@ -725,15 +769,15 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         }
     }
 
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {        switch central.state {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === self.central else { return }
+        switch central.state {
         case .poweredOn:
-            isPoweredOn = true
             if let pending = powerPending {
                 powerPending = nil
                 pending.continuation.resume()
             }
         case .poweredOff, .unsupported, .unauthorized:
-            isPoweredOn = false
             if let pending = powerPending {
                 powerPending = nil
                 pending.continuation.resume(throwing: TransportError.bluetoothUnavailable)
@@ -747,12 +791,14 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        guard central === self.central else { return }
         scannedPeripherals[peripheral.identifier] = peripheral
         scannedRSSI[peripheral.identifier] = RSSI.intValue
+        if peripheral.identifier == scanTarget { finishScan() }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        if peripheral === self.peripheral {
+        if peripheral === self.peripheral, connectPending != nil {
             peripheral.discoverServices([Self.serviceUUID])
         }
     }
@@ -782,6 +828,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     // MARK: - CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral === self.peripheral, connectPending != nil else { return }
         guard let services = peripheral.services else {
             failConnectIfPending(error ?? TransportError.serviceNotFound)
             return
@@ -797,6 +844,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral === self.peripheral, connectPending != nil else { return }
         guard let characteristics = service.characteristics else {
             failConnectIfPending(error ?? TransportError.characteristicNotFound)
             return
@@ -823,6 +871,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         if characteristic === otaChar, let upload {
             guard peripheral === self.peripheral, !upload.awaitingDeviceInfo else { return }
             guard error == nil, characteristic.isNotifying else {
@@ -844,6 +893,7 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         if peripheral === self.peripheral, characteristic === deviceInfoChar,
            let upload, upload.awaitingDeviceInfo, let otaChar {
             guard canIssueATT(peripheral, "OTA notify") else {
@@ -889,6 +939,11 @@ final class BleTransport: NSObject, BLELinkTransport, CBCentralManagerDelegate, 
         finishUpload(error)
         if let pending = scanPending {
             scanPending = nil
+            scanTarget = nil
+            pending.continuation.resume(throwing: error)
+        }
+        if let pending = powerPending {
+            powerPending = nil
             pending.continuation.resume(throwing: error)
         }
         failConnectIfPending(error)

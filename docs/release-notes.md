@@ -7,7 +7,7 @@ The latest release notes also ship in `release/` (see `release/README.md`). Preb
 
 ## v1.1.6
 
-BLE updates now support compressed and pipelined full transfers and phone-generated deltas on compatible gauges. iOS can recover a stale connection after OTA. The Neon readout color matches its ATMO label. Android build 18 and iOS build 16 accompany this release. Physical hardware testing was waived.
+BLE updates now support compressed and pipelined full transfers and phone-generated deltas on compatible gauges. iOS can recover a stale connection after OTA. The Neon readout color matches its ATMO label. Android build 18 and iOS build 16 accompanied the original release. The refreshed iOS build 17 retires stale Bluetooth managers and retries by scanning for the saved gauge. Physical hardware testing was waived.
 
 ## v1.1.5
 
