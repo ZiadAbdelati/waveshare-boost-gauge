@@ -1,5 +1,7 @@
 package com.boostgauge.app.data.transport
 
+import android.Manifest
+import android.app.Application
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
@@ -50,6 +52,8 @@ class BleTransportGattLifecycleTest {
     fun setUp() {
         FakeBluetoothGattShadow.reset()
         FakeBluetoothGattShadow.service = boostService()
+        shadowOf(ApplicationProvider.getApplicationContext<Application>())
+            .grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
     }
 
     @After
@@ -162,5 +166,24 @@ class BleTransportGattLifecycleTest {
         assertEquals("timed-out connect must close the gatt", 1, FakeBluetoothGattShadow.closeCount)
         assertEquals(1, FakeBluetoothGattShadow.disconnectCount)
         assertFalse(transport.linkUp.value)
+    }
+
+    @Test
+    fun lostBackgroundStatusNotificationDoesNotStarveForegroundControlRequest() = runBlocking {
+        FakeBluetoothGattShadow.answerAfterFirstWrite = true
+        val transport = newTransport()
+        try {
+            connectOnRealDispatcher(transport).getOrThrow()
+            assertTrue(
+                "the automatic status poll should issue a Control write",
+                FakeBluetoothGattShadow.firstControlWrite.await(3, java.util.concurrent.TimeUnit.SECONDS),
+            )
+            // No response to the first /state. A normal request timeout is 20 s.
+            val response = kotlinx.coroutines.withTimeout(5_000L) { transport.get("themes") }
+            assertEquals(200, response.status)
+            assertEquals(2, FakeBluetoothGattShadow.controlWriteCount)
+        } finally {
+            transport.close()
+        }
     }
 }

@@ -1,5 +1,12 @@
 package com.boostgauge.app.ui.screens
 
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
+import com.boostgauge.app.ui.viewmodels.FirmwareViewModel
+import com.boostgauge.app.data.localDowngrade
+import com.boostgauge.app.data.sameFirmwareVersion
+import com.boostgauge.app.data.newerRelease
 import android.Manifest
 import android.app.Application
 import android.content.pm.PackageManager
@@ -58,12 +65,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -72,6 +81,7 @@ import com.boostgauge.app.AppContainer
 import com.boostgauge.app.data.ConnectionStatus
 import com.boostgauge.app.data.api.Obd
 import com.boostgauge.app.data.settings.TransportSelection
+import com.boostgauge.app.data.settings.AppearanceMode
 import com.boostgauge.app.data.transport.BleScanResult
 import com.boostgauge.app.data.transport.BleScanner
 import com.boostgauge.app.ui.BoostCaption
@@ -103,7 +113,7 @@ internal enum class SettingsPage(val title: String) {
 }
 
 @Composable
-fun SettingsScreen(container: AppContainer) {
+fun SettingsScreen(container: AppContainer, appearance: AppearanceMode) {
     val app = LocalContext.current.applicationContext as Application
     val viewModel: SettingsViewModel = viewModel(
         factory = viewModelFactory {
@@ -123,10 +133,13 @@ fun SettingsScreen(container: AppContainer) {
             }
         },
     )
+    val updater: FirmwareViewModel = viewModel()
+    val update by updater.state.collectAsState()
     val state by viewModel.state.collectAsState()
     val selection by viewModel.transportSelection.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
     val status by viewModel.status.collectAsState()
+    val scope = rememberCoroutineScope()
     val fields = state.fields
     LaunchedEffect(Unit) { viewModel.refreshAll() }
     LaunchedEffect(connectionStatus) {
@@ -150,6 +163,34 @@ fun SettingsScreen(container: AppContainer) {
                 SettingsPage.entries.firstOrNull { it.name == aliased }
                     ?: SettingsPage.entries.firstOrNull { it.title == name }
                     ?: SettingsPage.entries.firstOrNull { it.title == aliased }
+            },
+        )
+    }
+    val connectedStatus = status.takeIf { connectionStatus == ConnectionStatus.Connected }
+    LaunchedEffect(page) {
+        if (page == SettingsPage.About && update.release == null && update.local == null) {
+            updater.checkLatest(connectedStatus?.firmwareVersion)
+        }
+    }
+    if (update.installing) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        androidx.compose.runtime.DisposableEffect(view) {
+            val previous = view.keepScreenOn
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = previous }
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Updating gauge") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(update.message)
+                    update.progress?.let { androidx.compose.material3.LinearProgressIndicator(progress = { it }) }
+                    Text("Keep the gauge powered and this app open.", style = BoostFootnote)
+                }
+            },
+            confirmButton = {
+                if (update.cancellable) TextButton(onClick = updater::cancel) { Text("Cancel") }
             },
         )
     }
@@ -184,7 +225,20 @@ fun SettingsScreen(container: AppContainer) {
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = { viewModel.refreshAll() }) {
+                if (page == null) {
+                    val dark = appearance == AppearanceMode.DARK ||
+                        (appearance == AppearanceMode.SYSTEM && isSystemInDarkTheme())
+                    IconButton(onClick = {
+                        scope.launch {
+                            container.settingsStore.setAppearance(if (dark) AppearanceMode.LIGHT else AppearanceMode.DARK)
+                        }
+                    }) {
+                        Icon(
+                            if (dark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                            contentDescription = if (dark) "Switch to light mode" else "Switch to dark mode",
+                        )
+                    }
+                } else IconButton(onClick = { viewModel.refreshAll() }) {
                     Icon(
                         Icons.Filled.Refresh,
                         contentDescription = "Refresh settings",
@@ -201,10 +255,12 @@ fun SettingsScreen(container: AppContainer) {
             }
             SettingsPage.Connection -> item {
                 val reconnectAttempt by viewModel.reconnectAttempt.collectAsState()
+                val connectionError by viewModel.connectionError.collectAsState()
                 TransportSection(
                     selection = selection,
                     connectionStatus = connectionStatus,
                     reconnectAttempt = reconnectAttempt,
+                    connectionError = connectionError,
                     scanning = state.scanning,
                     scanCompleted = state.scanCompleted,
                     scannedDevices = state.scannedDevices,
@@ -313,7 +369,7 @@ fun SettingsScreen(container: AppContainer) {
                 )
             }
             SettingsPage.About -> item {
-                AboutSection(status = status)
+                AboutSection(connectedStatus, updater, container)
             }
         }
     }
@@ -390,6 +446,7 @@ private fun TransportSection(
     selection: TransportSelection,
     connectionStatus: ConnectionStatus,
     reconnectAttempt: Int?,
+    connectionError: String?,
     scanning: Boolean,
     scanCompleted: Boolean,
     scannedDevices: List<BleScanResult>,
@@ -401,6 +458,8 @@ private fun TransportSection(
 ) {
     GroupedSection {
         val peerKnown = selection.bleAddress.isNotBlank()
+        val peerName = scannedDevices.firstOrNull { it.address.equals(selection.bleAddress, ignoreCase = true) }
+            ?.name ?: selection.bleName.ifBlank { "BoostGauge" }
         val statusColor = if (connectionStatus == ConnectionStatus.Connected) {
             BoostColors.success
         } else {
@@ -412,11 +471,19 @@ private fun TransportSection(
             color = statusColor,
             modifier = Modifier.padding(vertical = 4.dp),
         )
+        if (connectionStatus == ConnectionStatus.Reconnecting && connectionError != null) {
+            CaptionText("Last attempt failed · $connectionError")
+        }
+        if (!peerKnown) {
+            CaptionText("Hold two fingers on the gauge until the QR code appears. Swipe left and turn on APP BLE.")
+        }
+        var permissionDenied by rememberSaveable { mutableStateOf(false) }
         val context = LocalContext.current
         val permissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions(),
         ) { grants ->
-            if (grants.values.all { it }) onScan() else Unit
+            permissionDenied = grants.isEmpty() || !grants.values.all { it }
+            if (!permissionDenied) onScan()
         }
         Button(
             onClick = {
@@ -435,6 +502,7 @@ private fun TransportSection(
                 val missing = wanted.filter {
                     ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
                 }
+                permissionDenied = false
                 if (missing.isEmpty()) onScan() else permissionLauncher.launch(missing.toTypedArray())
             },
             enabled = !scanning,
@@ -444,6 +512,15 @@ private fun TransportSection(
                 CircularProgressIndicator(modifier = Modifier.padding(end = 8.dp), strokeWidth = 2.dp)
             }
             Text(if (scanning) "Scanning…" else "Scan for BoostGauge")
+        }
+        if (permissionDenied) {
+            CaptionText(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    "Allow Nearby devices in Android app settings to scan and connect."
+                } else {
+                    "Allow Location for BoostGauge and turn on Android Location to scan."
+                },
+            )
         }
         // Saved gauge row: shown whenever a peer is remembered AND the link is
         // not connected (incl. auto-reconnect + fresh launch). Hidden entirely
@@ -458,7 +535,7 @@ private fun TransportSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(selection.bleName.ifBlank { "BoostGauge" }, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
+                        Text(peerName, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             selection.bleAddress,
                             style = BoostCaption,
@@ -479,7 +556,7 @@ private fun TransportSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(selection.bleName.ifBlank { "BoostGauge" }, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
+                        Text(peerName, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             selection.bleAddress,
                             style = BoostCaption,
@@ -495,7 +572,7 @@ private fun TransportSection(
                         }
                     }
                 }
-                CaptionText("Saved gauge — reconnect to ${selection.bleName.ifBlank { "this gauge" }}")
+                CaptionText("Saved gauge — reconnect to $peerName")
             }
             SavedRowAction.Reconnecting -> {
                 Row(
@@ -504,7 +581,7 @@ private fun TransportSection(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text(selection.bleName.ifBlank { "BoostGauge" }, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
+                        Text(peerName, style = BoostMetric, color = MaterialTheme.colorScheme.onSurface)
                         Text(
                             selection.bleAddress,
                             style = BoostCaption,
@@ -519,7 +596,7 @@ private fun TransportSection(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                CaptionText("Saved gauge — ${selection.bleName.ifBlank { "this gauge" }}")
+                CaptionText("Saved gauge — $peerName")
             }
             null -> Unit
         }
@@ -533,9 +610,10 @@ private fun TransportSection(
         }
         // "No gauge found" is ONLY the empty result of a user-initiated scan —
         // never while a peer is remembered (it would contradict the saved row).
-        if (scanCompleted && !scanning && scannedDevices.isEmpty() && !peerKnown) {
+        if (scanCompleted && !scanning && !permissionDenied && scannedDevices.isEmpty() && !peerKnown) {
             Text(
-                text = "No gauge found. Make sure the gauge is advertising.",
+                text = "No gauge found. Disconnect any other phone or tablet using the gauge and scan again." +
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) " Check that Android Location is on." else "",
                 style = BoostFootnote,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 2.dp),
@@ -1325,8 +1403,49 @@ private fun WifiSection(
 
 
 @Composable
-private fun AboutSection(status: com.boostgauge.app.data.api.Status?) {
+private fun AboutSection(
+    status: com.boostgauge.app.data.api.Status?,
+    updater: FirmwareViewModel,
+    container: AppContainer,
+) {
+    val update by updater.state.collectAsState()
     val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) updater.selectFile(context.contentResolver, uri)
+    }
+    val local = update.local
+    val connectedVersion = status?.firmwareVersion?.takeIf { it.isNotBlank() }
+    val downgrade = local?.let { file ->
+        connectedVersion?.let { localDowngrade(file.tag, it) }
+    }
+    var confirmLocal by remember(local, connectedVersion) { mutableStateOf(false) }
+    if (confirmLocal && local != null && connectedVersion != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmLocal = false },
+            title = {
+                Text(if (sameFirmwareVersion(local.tag, connectedVersion)) "Reinstall firmware?" else "Install firmware file?")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${local.name} · ${local.tag} · ${local.image.bytes.size} bytes")
+                    Text("Install only firmware from a source you trust. This file has not been verified against a published release.")
+                    when (downgrade) {
+                        true -> Text("Downgrading from $connectedVersion to ${local.tag} may remove Bluetooth updates. Future updates may require Wi-Fi or USB.")
+                        null -> Text("Cannot determine version order for $connectedVersion and ${local.tag}. Installing this file may remove Bluetooth updates. Future updates may require Wi-Fi or USB.")
+                        false -> Unit
+                    }
+                    Text("Park first. Wi-Fi and OBD pause during installation.")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLocal = false
+                    updater.install(container, local, connectedVersion)
+                }, enabled = !update.busy) { Text("Install via Bluetooth") }
+            },
+            dismissButton = { TextButton(onClick = { confirmLocal = false }) { Text("Cancel") } },
+        )
+    }
     val appVersion = try {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
         "${info.versionName} (${info.longVersionCode})"
@@ -1354,6 +1473,43 @@ private fun AboutSection(status: com.boostgauge.app.data.api.Status?) {
                 Text("Firmware", style = BoostMetric, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(firmware, style = BoostMetricValue, color = MaterialTheme.colorScheme.onSurface)
             }
+            update.release?.takeIf { local == null }?.let { release ->
+                val newer = status?.let { runCatching { newerRelease(release.tag, firmware) }.getOrNull() }
+                Text(when (newer) {
+                    true -> "Available on GitHub · ${release.tag}"
+                    false -> "Up to date · latest release ${release.tag}"
+                    null -> "GitHub · ${release.tag} · Connect a gauge with a known version to install."
+                })
+                if (newer != false) {
+                    if (update.downloaded) {
+                        Text("Park first. Wi-Fi and OBD pause during installation.", style = BoostFootnote)
+                        Button(onClick = { updater.install(container) }, enabled = !update.busy && newer == true) {
+                            Text("Install via Bluetooth")
+                        }
+                    } else {
+                        Button(onClick = updater::download, enabled = !update.busy) {
+                            Text("Download ${release.tag} · ${release.size / 1000} KB")
+                        }
+                    }
+                }
+            }
+            if (local == null) {
+                TextButton(onClick = { updater.checkLatest(connectedVersion) }, enabled = !update.busy) {
+                    Text("Check for updates")
+                }
+            }
+            TextButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !update.installing && !update.readingFile) {
+                Text("Choose firmware file…")
+            }
+            local?.let { file ->
+                Text("${file.name} · ${file.tag} · ${file.image.bytes.size} bytes")
+                if (connectedVersion == null) Text("Connect a gauge with a known version to install.", style = BoostFootnote)
+                Button(onClick = { confirmLocal = true }, enabled = !update.busy && connectedVersion != null) {
+                    Text("Install via Bluetooth")
+                }
+                TextButton(onClick = updater::clearFile, enabled = !update.busy) { Text("Clear firmware file") }
+            }
+            if (update.message.isNotEmpty()) Text(update.message, style = BoostFootnote)
         }
     }
 }

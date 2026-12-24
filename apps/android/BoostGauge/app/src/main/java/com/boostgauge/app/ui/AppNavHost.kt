@@ -15,6 +15,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -25,6 +26,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.boostgauge.app.AppContainer
+import com.boostgauge.app.data.settings.AppearanceMode
 import com.boostgauge.app.ui.screens.CalibrationScreen
 import com.boostgauge.app.ui.screens.DashboardScreen
 import com.boostgauge.app.ui.screens.LogsScreen
@@ -43,7 +45,8 @@ private val destinations = listOf(
 
 @Composable
 fun BoostGaugeApp(container: AppContainer) {
-    BoostGaugeTheme {
+    val appearance by container.settingsStore.appearance.collectAsState(initial = AppearanceMode.SYSTEM)
+    BoostGaugeTheme(appearance) {
         val navController = rememberNavController()
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
@@ -86,7 +89,7 @@ fun BoostGaugeApp(container: AppContainer) {
             ) {
                 composable("status") { DashboardScreen(container) }
                 composable("themes") { ThemesScreen(container) }
-                composable("settings") { SettingsScreen(container) }
+                composable("settings") { SettingsScreen(container, appearance) }
                 composable("calibration") { CalibrationScreen(container) }
                 composable("logs") { LogsScreen(container) }
             }

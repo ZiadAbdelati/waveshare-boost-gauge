@@ -113,8 +113,9 @@ class BleTransportStaleBondRecoveryTest {
     }
 
     /** Transport with an injected fake bond stack and full GATT sequence. */
-    private fun newTransport(bond: FakeBondOperations): BleTransport =
+    private fun newTransport(bond: FakeBondOperations, onGattStart: () -> Unit = {}): BleTransport =
         BleTransport(context, address, bondOps = bond) { device, callback ->
+            onGattStart()
             val gatt = ShadowBluetoothGatt.newInstance(device)
             FakeBluetoothGattShadow.callback = callback
             FakeBluetoothGattShadow.lastGatt = gatt
@@ -130,6 +131,21 @@ class BleTransportStaleBondRecoveryTest {
         runBlocking {
             runCatching { withContext(Dispatchers.Default) { transport.connect() } }
         }
+
+    @Test
+    fun existingBondInProgressSettlesBeforeConnectingWithoutRebonding() {
+        val bond = FakeBondOperations(state = BluetoothDevice.BOND_BONDING)
+        var stateAtGattStart: Int? = null
+        val transport = newTransport(bond) { stateAtGattStart = bond.state }
+        val result = connectOnRealDispatcher(transport)
+
+        assertTrue("connect should wait for the existing bond: ${result.exceptionOrNull()}", result.isSuccess)
+        assertTrue(transport.linkUp.value)
+        assertEquals(BluetoothDevice.BOND_BONDED, stateAtGattStart)
+        assertEquals(0, bond.createCalls)
+        assertEquals(0, bond.removeCalls)
+        assertEquals(1, FakeBluetoothGattShadow.writeDescriptorCount)
+    }
 
     @Test
     fun insufficientEncryptionTriggersStaleBondRecoveryBeforeCccdWrite() {

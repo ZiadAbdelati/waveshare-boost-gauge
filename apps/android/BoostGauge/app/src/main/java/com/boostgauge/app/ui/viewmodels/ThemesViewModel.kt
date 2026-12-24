@@ -16,7 +16,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -29,6 +28,7 @@ class ThemesViewModel(
 
     data class UiState(
         val loading: Boolean = true,
+        val syncingNeon: Boolean = false,
         val themes: List<ThemeInfo> = emptyList(),
         val activeThemeId: String = "",
         val activatingId: String? = null,
@@ -56,7 +56,29 @@ class ThemesViewModel(
         val neonFont: Int = 0,
         val neonPreset: Int = 0,
         val neonMarqueeSpin: Boolean = false,
-    )
+    ) {
+        // Render the same draft the controls show, including zero/false values.
+        // The last confirmed board payload may lag several edits behind.
+        fun previewPayload(): ThemesPayload? = payload?.copy(
+            arcGradient = arcGradient, dynoTrueBlack = dynoTrueBlack,
+            hudGradient = hudGradient, hudTrueBlack = hudTrueBlack,
+            bigDigitStaticBg = bigDigitStaticBg, bigDigitColorText = bigDigitColorText,
+            bigDigitStaticColor = bigDigitStaticColor, bigDigitTextColor = bigDigitTextColor,
+            vaultFace = vaultFace, vaultVignette = vaultVignette,
+            vaultNeedleRed = vaultNeedleRed, vaultNeedleTail = vaultNeedleTail,
+            neonLayout = neonLayout, neonPreset = neonPreset, neonFont = neonFont,
+            neonMarqueeSpin = neonMarqueeSpin,
+        )
+
+        fun previewTheme(theme: ThemeInfo): ThemeInfo {
+            val edits = themeColorEdits[theme.id] ?: return theme
+            return theme.copy(colors = theme.colors.copy(
+                vacuum = edits["vacuum"] ?: theme.colors.vacuum,
+                boost = edits["boost"] ?: theme.colors.boost,
+                overboost = edits["overboost"] ?: theme.colors.overboost,
+            ))
+        }
+    }
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -121,7 +143,27 @@ class ThemesViewModel(
         val status: Status?,
     )
 
+    private var activationSeq = 0
+
+    /**
+     * Monotonic guard shared by every list-apply path (load/resync/activate).
+     * The activation echoes carry their own seq, but a load()/resync() apply
+     * carries none — a slow response captured before the board processed a
+     * newer selection could otherwise clobber it. Each request captures the
+     * current value and applies only while it is still the newest.
+     */
+    private var requestSeq = 0
+
+    // Main-thread confined. A BLE control request occupies the only slot until
+    // the entire fragmented reply arrives. Keep just the newest edit per field
+    // behind it, and never send a preset again just because Apply was tapped:
+    // the firmware resets all three zone colors every time it sees that key.
+    private val pendingNeon = mutableMapOf<String, JsonPrimitive>()
+    private val queuedNeon = mutableSetOf<String>()
+    private var applyNeonColors: Map<String, String>? = null
+
     init {
+        var previousConnection = connectionStatus.value
         load()
         // Transport loss must never leave the previous live /state on the
         // preview: hide the stale gauge preview (status/config) so the Themes
@@ -131,12 +173,19 @@ class ThemesViewModel(
         // transient reconnect.
         viewModelScope.launch {
             connectionStatus.collect { status ->
+                if (status == previousConnection) return@collect
+                previousConnection = status
                 if (status == ConnectionStatus.Connected) {
                     // Tab re-entry / reconnect: the board may have had its theme
                     // changed elsewhere (other phone, web UI). Re-sync the list
                     // and preview so the tab never shows a stale active theme.
-                    refreshPreview()
-                    if (_state.value.activeThemeId.isNotBlank()) resyncActiveTheme()
+                    // The initial load already requests both preview inputs.
+                    if (!_state.value.loading) {
+                        if (_state.value.themes.isEmpty()) load() else {
+                            refreshPreview()
+                            resyncActiveTheme()
+                        }
+                    }
                 } else if (_state.value.status != null || _state.value.config != null) {
                     _state.update { it.copy(status = null, config = null) }
                 }
@@ -151,7 +200,7 @@ class ThemesViewModel(
      * started before a newer activation cannot clobber the newer selection.
      */
     internal fun resyncActiveTheme() {
-        if (_state.value.loading) return
+        if (_state.value.loading || _state.value.syncingNeon) return
         val seq = ++requestSeq
         viewModelScope.launch {
             val result = withTimeoutOrNull(THEME_OP_TIMEOUT_MS) {
@@ -159,9 +208,10 @@ class ThemesViewModel(
             } ?: return@launch
             // A newer load/activation superseded this resync while it was in
             // flight: drop it so it cannot apply a stale activeThemeId.
-            if (seq != requestSeq) return@launch
+            if (seq != requestSeq || _state.value.syncingNeon) return@launch
+            adoptBaselines(result)
             _state.update {
-                it.copy(
+                it.withBoardNeon(result).copy(
                     themes = result.themes,
                     activeThemeId = result.activeThemeId,
                     payload = result,
@@ -183,6 +233,7 @@ class ThemesViewModel(
     /** Parallel load: themes/config/status fetched concurrently so a slow themes
      *  round trip never serializes the smaller config/state reads behind it. */
     fun load() {
+        if (_state.value.syncingNeon) return
         val seq = ++requestSeq
         viewModelScope.launch {
             _state.update { it.copy(loading = true, error = null) }
@@ -221,6 +272,7 @@ class ThemesViewModel(
         // Adopt the board's colors as the baseline and clear user edits for
         // every theme: a fresh load is authoritative, any pending edit the
         // user had not applied is dropped with it.
+        pendingNeon.clear()
         adoptBaselines(payload, clearAllEdits = true)
         _state.update { prev ->
             prev.copy(
@@ -250,17 +302,6 @@ class ThemesViewModel(
             )
         }
     }
-
-    private var activationSeq = 0
-
-    /**
-     * Monotonic guard shared by every list-apply path (load/resync/activate).
-     * The activation echoes carry their own seq, but a load()/resync() apply
-     * carries none — a slow response captured before the board processed a
-     * newer selection could otherwise clobber it. Each request captures the
-     * current value and applies only while it is still the newest.
-     */
-    private var requestSeq = 0
 
     /**
      * Theme activation is bounded: a half-dead BLE link (e.g. a request racing
@@ -400,61 +441,88 @@ class ThemesViewModel(
     fun updateVaultNeedleRed(value: Boolean) { _state.update { it.copy(vaultNeedleRed = value) } }
     fun updateVaultNeedleTail(value: Boolean) { _state.update { it.copy(vaultNeedleTail = value) } }
 
-    /**
-     * Neon controls apply each change immediately with a single-field PUT
-     * (web parity — the web UI puts each neon control on its own
-     * `PUT /api/v1/themes/config`). The firmware seeds colors from the
-     * current values and overwrites only the named keys, so a one-field body
-     * never repaints a stale palette — the exact bug the old
-     * colors-always-attached saveOptions had.
-     */
+    private fun UiState.withBoardNeon(board: ThemesPayload) = copy(
+        neonLayout = if ("neonLayout" in pendingNeon) neonLayout else board.neonLayout,
+        neonFont = if ("neonFont" in pendingNeon) neonFont else board.neonFont,
+        neonPreset = if ("neonPreset" in pendingNeon) neonPreset else board.neonPreset,
+        neonMarqueeSpin = if ("neonMarqueeSpin" in pendingNeon) neonMarqueeSpin else board.neonMarqueeSpin,
+    )
+
     private fun putNeonField(key: String, value: JsonPrimitive) {
+        pendingNeon[key] = value
+        queuedNeon.add(key)
+        syncNeon()
+    }
+
+    private fun syncNeon() {
+        if (state.value.syncingNeon) return
+        ++requestSeq // invalidate any older list read
+        _state.update { it.copy(syncingNeon = true, error = null) }
         viewModelScope.launch {
-            _state.update { it.copy(loading = true, error = null) }
-            val reqObj = buildJsonObject { put(key, value) }
-            val result = withTimeoutOrNull(THEME_OP_TIMEOUT_MS) {
-                runCatching { api.updateThemesConfig(reqObj) }
-            }
-            when {
-                result == null -> _state.update {
-                    it.copy(loading = false, error = "theme options request timed out")
-                }
-                result.isSuccess -> {
-                    val payload = result.getOrThrow()
-                    adoptBaselines(payload)
-                    _state.update {
-                        it.copy(
-                            loading = false,
-                            themes = payload.themes,
-                            activeThemeId = payload.activeThemeId,
-                            payload = payload,
-                            arcGradient = payload.arcGradient,
-                            hudGradient = payload.hudGradient,
-                            hudTrueBlack = payload.hudTrueBlack,
-                            dynoTrueBlack = payload.dynoTrueBlack,
-                            bigDigitStaticBg = payload.bigDigitStaticBg,
-                            bigDigitColorText = payload.bigDigitColorText,
-                            bigDigitStaticColor = payload.bigDigitStaticColor.ifBlank { "#000000" },
-                            bigDigitTextColor = payload.bigDigitTextColor.ifBlank { "#ffffff" },
-                            vaultFace = payload.vaultFace,
-                            vaultVignette = payload.vaultVignette,
-                            vaultNeedleRed = payload.vaultNeedleRed,
-                            vaultNeedleTail = payload.vaultNeedleTail,
-                            neonLayout = payload.neonLayout,
-                            neonFont = payload.neonFont,
-                            neonPreset = payload.neonPreset,
-                            neonMarqueeSpin = payload.neonMarqueeSpin,
-                        )
+            while (queuedNeon.isNotEmpty() || applyNeonColors != null) {
+                val fields = pendingNeon.filterKeys { it in queuedNeon }
+                queuedNeon.clear()
+                val colors = applyNeonColors
+                applyNeonColors = null
+                val patch = buildJsonObject {
+                    fields.forEach { (key, value) -> put(key, value) }
+                    if (colors != null) {
+                        put("id", "neon")
+                        if (colors.isNotEmpty()) putJsonObject("colors") {
+                            colors.forEach { (key, value) -> put(key, value) }
+                        }
                     }
                 }
-                else -> _state.update {
-                    it.copy(
-                        loading = false,
-                        error = result.exceptionOrNull()?.message ?: "failed to save theme options",
+                // Reserve part of the same deadline for a readback. The board
+                // may have applied the patch even if a reply fragment was lost.
+                val board = withTimeoutOrNull(THEME_OP_TIMEOUT_MS) {
+                    withTimeoutOrNull(NEON_WRITE_TIMEOUT_MS) {
+                        runCatching { api.updateThemesConfig(patch) }.getOrNull()
+                    } ?: runCatching { api.getThemes() }.getOrNull()
+                        ?.takeIf { it.confirmsNeon(fields, colors.orEmpty()) }
+                }
+                if (board == null) {
+                    // Leave the draft available for Apply. An unrelated edit must
+                    // never silently retry an unconfirmed preset and reset colors.
+                    if (!colors.isNullOrEmpty() || queuedNeon.isEmpty()) {
+                        _state.update { it.copy(error = NEON_UNCONFIRMED) }
+                    }
+                    continue
+                }
+                fields.forEach { (key, value) ->
+                    if (pendingNeon[key] == value) {
+                        pendingNeon.remove(key)
+                        queuedNeon.remove(key)
+                    }
+                }
+                adoptBaselines(board)
+                _state.update { current ->
+                    // A color may have been edited again while Apply was in flight.
+                    val remaining = current.themeColorEdits["neon"].orEmpty()
+                        .filter { (key, value) -> colors?.get(key) != value }
+                    val edits = if (remaining.isEmpty()) current.themeColorEdits - "neon"
+                        else current.themeColorEdits + ("neon" to remaining)
+                    current.withBoardNeon(board).copy(
+                        themes = board.themes,
+                        payload = board,
+                        themeColorEdits = edits,
                     )
                 }
             }
+            _state.update {
+                it.copy(syncingNeon = false, error = if (pendingNeon.isEmpty()) it.error else NEON_UNCONFIRMED)
+            }
         }
+    }
+
+    private fun ThemesPayload.confirmsNeon(fields: Map<String, JsonPrimitive>, colors: Map<String, String>): Boolean {
+        val values = mapOf(
+            "neonLayout" to JsonPrimitive(neonLayout), "neonFont" to JsonPrimitive(neonFont),
+            "neonPreset" to JsonPrimitive(neonPreset), "neonMarqueeSpin" to JsonPrimitive(neonMarqueeSpin),
+        )
+        val palette = themes.firstOrNull { it.id == "neon" }?.let(::baselineColorsOf) ?: return false
+        return fields.all { (key, value) -> values[key] == value } &&
+            colors.all { (key, value) -> value.equals(palette[key], ignoreCase = true) }
     }
 
     fun setNeonPreset(value: Int) {
@@ -481,6 +549,14 @@ class ThemesViewModel(
     }
 
     fun saveOptions(themeId: String) {
+        if (themeId == "neon") {
+            val colors = state.value.themeColorEdits[themeId].orEmpty()
+            if (colors.isEmpty() && state.value.syncingNeon) return
+            if (!state.value.syncingNeon) queuedNeon.addAll(pendingNeon.keys)
+            applyNeonColors = colors
+            syncNeon()
+            return
+        }
         viewModelScope.launch {
             val cur = _state.value
             _state.update { it.copy(loading = true, error = null) }
@@ -513,12 +589,6 @@ class ThemesViewModel(
                         put("bigDigitColorText", cur.bigDigitColorText)
                         put("bigDigitStaticColor", cur.bigDigitStaticColor)
                         put("bigDigitTextColor", cur.bigDigitTextColor)
-                    }
-                    "neon" -> {
-                        put("neonLayout", cur.neonLayout)
-                        put("neonFont", cur.neonFont)
-                        put("neonPreset", cur.neonPreset)
-                        put("neonMarqueeSpin", cur.neonMarqueeSpin)
                     }
                 }
                 if (!editedColors.isNullOrEmpty()) {
@@ -561,10 +631,6 @@ class ThemesViewModel(
                             vaultVignette = payload.vaultVignette,
                             vaultNeedleRed = payload.vaultNeedleRed,
                             vaultNeedleTail = payload.vaultNeedleTail,
-                            neonLayout = payload.neonLayout,
-                            neonFont = payload.neonFont,
-                            neonPreset = payload.neonPreset,
-                            neonMarqueeSpin = payload.neonMarqueeSpin,
                         )
                     }
                 }
@@ -627,6 +693,8 @@ class ThemesViewModel(
          * ladder (~20 s × 5 ≈ 100 s) and pin the row spinner for 30 s+.
          */
         const val THEME_OP_TIMEOUT_MS = 10_000L
+        private const val NEON_WRITE_TIMEOUT_MS = 6_000L
+        private const val NEON_UNCONFIRMED = "Couldn’t confirm Neon settings. Tap Apply to retry."
 
         /** Bound on the full themes-page load (list + config + status). */
         const val THEMES_LOAD_TIMEOUT_MS = 15_000L

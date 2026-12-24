@@ -7,6 +7,7 @@
 
 void boost_obd_init(void) {}
 void boost_obd_set_enabled(bool enabled) { (void)enabled; }
+void boost_obd_pause_for_ota(bool paused) { (void)paused; }
 bool boost_obd_enabled(void) { return false; }
 
 /* BLE-less image: the shared NimBLE host never exists. Keep the host API the

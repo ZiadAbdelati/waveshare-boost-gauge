@@ -55,6 +55,7 @@
  * then degrades to inert stubs so main.c/boost_web.c need no #ifdefs. */
 #if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED && CONFIG_BOOST_TPMS_BLE_ENABLED
 #define APP_BLE_BUILT 1
+#include "boost_ble_ota.h"
 #include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
@@ -117,7 +118,7 @@ static const char *TAG = "boost_app_ble";
 #define APP_NVS_KEY          "app_ble"
 
 /* Service b6a00000-0000-4000-8000-00000000b6a0 and characteristics
- * b6a00001..b6a00004, as full 128-bit little-endian byte arrays (the NimBLE
+ * b6a00001..b6a00005, as full 128-bit little-endian byte arrays (the NimBLE
  * ble_uuid128_t convention, verified against ble_uuid_to_str()/known
  * examples). */
 static const ble_uuid128_t s_uuid_svc =
@@ -136,8 +137,13 @@ static const ble_uuid128_t s_uuid_dev_info =
     BLE_UUID128_INIT(0xa0, 0xb6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
                      0x00, 0x40, 0x00, 0x00, 0x04, 0x00, 0xa0, 0xb6);
 
+static const ble_uuid128_t s_uuid_ota =
+    BLE_UUID128_INIT(0xa0, 0xb6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+                     0x00, 0x40, 0x00, 0x00, 0x05, 0x00, 0xa0, 0xb6);
+
 typedef enum {
     APP_EV_START = 1,
+    APP_EV_OTA,
     APP_EV_STOP,
     APP_EV_CONNECTED,
     APP_EV_DISCONNECTED,
@@ -180,9 +186,12 @@ static uint16_t s_att_mtu = 23;
 static uint16_t s_ctl_val_handle;
 static uint16_t s_status_val_handle;
 static uint16_t s_log_val_handle;
+static uint16_t s_ota_val_handle;
 static uint16_t s_dev_info_val_handle;
 
-static char s_device_info[128];
+static char s_device_info[256];
+static char s_delta_info[96];
+static portMUX_TYPE s_info_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_ble_sta_ip[32] = "";
 static size_t s_pending_logs_limit = 0;
 
@@ -190,22 +199,29 @@ static void app_device_info_rebuild(void)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
     char ip_part[48];
-    if (s_ble_sta_ip[0] != '\0') {
-        snprintf(ip_part, sizeof(ip_part), ",\"ip\":\"%s\"", s_ble_sta_ip);
+    char ip[sizeof(s_ble_sta_ip)];
+    portENTER_CRITICAL(&s_info_lock);
+    memcpy(ip, s_ble_sta_ip, sizeof(ip));
+    portEXIT_CRITICAL(&s_info_lock);
+    if (ip[0] != '\0') {
+        snprintf(ip_part, sizeof(ip_part), ",\"ip\":\"%s\"", ip);
     } else {
         ip_part[0] = '\0';
     }
     snprintf(s_device_info, sizeof(s_device_info),
-             "{\"name\":\"BoostGauge\",\"fw\":\"%s\",\"api\":1%s}",
-             desc != NULL ? desc->version : "unknown", ip_part);
+             "{\"name\":\"BoostGauge\",\"fw\":\"%s\",\"api\":1,\"ota\":2%s%s}",
+             desc != NULL ? desc->version : "unknown", ip_part, s_delta_info);
 }
 
 void boost_app_ble_set_sta_ip(const char *ip)
 {
     if (ip != NULL) {
-        snprintf(s_ble_sta_ip, sizeof(s_ble_sta_ip), "%s", ip);
+        char snapshot[sizeof(s_ble_sta_ip)] = {0};
+        snprintf(snapshot, sizeof(snapshot), "%s", ip);
+        portENTER_CRITICAL(&s_info_lock);
+        memcpy(s_ble_sta_ip, snapshot, sizeof(snapshot));
+        portEXIT_CRITICAL(&s_info_lock);
     }
-    app_device_info_rebuild();
 }
 
 /* Per-connection log CSV cache ("generate on demand into a heap buffer").
@@ -1328,15 +1344,10 @@ static int app_dev_info_access(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    ESP_LOGI(TAG, "device info read: conn=%u offset=%u len=%u",
-             (unsigned)conn_handle, (unsigned)ctxt->offset,
-             (unsigned)strlen(s_device_info));
-    const size_t len = strlen(s_device_info);
-    if (ctxt->offset >= len) {
-        return BLE_ATT_ERR_INVALID_OFFSET;
-    }
-    const int rc = os_mbuf_append(ctxt->om, s_device_info + ctxt->offset,
-                                  (uint16_t)(len - ctxt->offset));
+    // NimBLE ble_gatts_val_access applies the read-blob offset itself.
+    // Hold one snapshot across fragments even if the station IP changes.
+    if (ctxt->offset == 0) app_device_info_rebuild();
+    const int rc = os_mbuf_append(ctxt->om, s_device_info, (uint16_t)strlen(s_device_info));
     return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -1443,7 +1454,23 @@ static int app_log_access(uint16_t conn_handle, uint16_t attr_handle,
 static int app_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    if (attr_handle == s_ota_val_handle) {
+        if (!s_enabled || conn_handle != s_conn_handle || !s_evq || !s_task) {
+            return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+        }
+        bool start;
+        int rc = boost_ble_ota_access(conn_handle, attr_handle, ctxt, &start);
+        if (start) {
+            app_ble_ev_t ev = { .type = APP_EV_OTA };
+            if (xQueueSend(s_evq, &ev, 0) != pdTRUE) {
+                boost_ble_ota_schedule_failed();
+                return BLE_ATT_ERR_INSUFFICIENT_RES;
+            }
+        }
+        return rc;
+    }
     if (attr_handle == s_ctl_val_handle) {
+        if (boost_ble_ota_busy()) return BLE_ATT_ERR_INSUFFICIENT_RES;
         return app_control_access(conn_handle, attr_handle, ctxt, arg);
     }
     if (attr_handle == s_status_val_handle) {
@@ -1493,6 +1520,13 @@ static const struct ble_gatt_svc_def s_svc_defs[] = {
                 .val_handle = &s_dev_info_val_handle,
                 .flags = BLE_GATT_CHR_F_READ,
             },
+            {
+                .uuid = &s_uuid_ota.u,
+                .access_cb = app_svc_access,
+                .val_handle = &s_ota_val_handle,
+                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY |
+                         BLE_GATT_CHR_F_WRITE_ENC,
+            },
             { 0 },
         },
     },
@@ -1524,6 +1558,7 @@ static int app_gap_event(struct ble_gap_event *event, void *arg)
         return 0;
     case BLE_GAP_EVENT_DISCONNECT:
         ev.type = APP_EV_DISCONNECTED;
+        boost_ble_ota_disconnect(event->disconnect.conn.conn_handle);
         ev.conn_handle = event->disconnect.conn.conn_handle;
         ESP_LOGW(TAG, "phone disconnected (handle %u, reason %u)",
                  (unsigned)event->disconnect.conn.conn_handle,
@@ -1546,6 +1581,23 @@ static int app_gap_event(struct ble_gap_event *event, void *arg)
          * kept as a diagnostic in case the security config ever changes. */
         ESP_LOGW(TAG, "unexpected passkey action %u",
                  (unsigned)event->passkey.params.action);
+        return 0;
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        struct ble_gap_conn_desc peer;
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &peer) == 0) {
+            ESP_LOGI(TAG, "interval=%u us latency=%u (update status=%d)",
+                     (unsigned)peer.conn_itvl * 1250u, (unsigned)peer.conn_latency,
+                     event->conn_update.status);
+        }
+        return 0;
+    }
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        ESP_LOGI(TAG, "PHY RX=%u TX=%u (update status=%d)", (unsigned)event->phy_updated.rx_phy,
+                 (unsigned)event->phy_updated.tx_phy, event->phy_updated.status);
+        return 0;
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        ESP_LOGI(TAG, "data length RX=%u TX=%u", (unsigned)event->data_len_chg.max_rx_octets,
+                 (unsigned)event->data_len_chg.max_tx_octets);
         return 0;
     case BLE_GAP_EVENT_MTU:
         if (event->mtu.channel_id == BLE_L2CAP_CID_ATT) {
@@ -1677,9 +1729,17 @@ static void app_driver_task(void *arg)
 
         switch (ev.type) {
         case APP_EV_START:
+            if (!s_delta_info[0]) {
+                const char *hash = boost_ble_ota_source_sha256();
+                if (hash) snprintf(s_delta_info, sizeof(s_delta_info),
+                                   ",\"delta\":1,\"sha256\":\"%s\"", hash);
+            }
             s_want_adv = true;
             adv_retries = 0;
             app_adv_attempt(&adv_retries);
+            break;
+        case APP_EV_OTA:
+            boost_ble_ota_worker();
             break;
         case APP_EV_STOP:
             s_want_adv = false;
@@ -1867,8 +1927,6 @@ static void app_ble_register_host_config(void)
         ESP_LOGW(TAG, "preferred MTU %u rejected (%d)", (unsigned)APP_BLE_MTU, mtu_rc);
     }
 
-    /* Security config applies to the shared host before it starts: LE Secure
-     * Connections + MITM, display-only passkey, bonding enabled. */
     /* Just Works pairing (user decision 2026-08-23): encrypted + bonded, no
      * passkey. Trades MITM protection for a zero-interaction pairing UX —
      * the panel-passkey overlay cost a full debug cycle and never won the
@@ -1936,7 +1994,6 @@ void boost_app_ble_init(void)
         s_enabled = app_ble_nvs_read_enabled();
     }
 
-    app_device_info_rebuild();
 
     /* Host-dependent config only when the shared host is already mounted
      * (tpmsBle boot path). Otherwise start() registers after mounting. */
@@ -2000,6 +2057,7 @@ void boost_app_ble_start(void)
 void boost_app_ble_stop(void)
 {
     app_ble_ev_t ev = { 0 };
+    boost_ble_ota_disconnect(s_conn_handle);
     ev.type = APP_EV_STOP;
     if (s_evq != NULL) {
         (void)xQueueSend(s_evq, &ev, 0);

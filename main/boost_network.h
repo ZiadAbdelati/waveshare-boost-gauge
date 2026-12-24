@@ -74,6 +74,10 @@ esp_err_t boost_network_start(uint32_t timeout_ms);
  * DHCP window. */
 void boost_network_wait_sta(uint32_t timeout_ms);
 
+/* Suspend the driver without removing AP/STA settings or netifs. */
+esp_err_t boost_network_pause(void);
+void boost_network_resume(void);
+
 void boost_network_get_status(boost_net_status_t *out);
 
 /**
