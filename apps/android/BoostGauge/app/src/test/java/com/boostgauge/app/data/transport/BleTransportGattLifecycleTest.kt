@@ -21,11 +21,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBluetoothGatt
 import org.robolectric.Shadows.shadowOf
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 
 /**
@@ -40,7 +36,6 @@ import kotlinx.coroutines.withContext
  * steps fire their callbacks immediately, so connect() completes without a
  * radio and the teardown paths can be asserted on.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows = [FakeBluetoothGattShadow::class], sdk = [33])
 class BleTransportGattLifecycleTest {
@@ -150,19 +145,18 @@ class BleTransportGattLifecycleTest {
     }
 
     @Test
-    fun timedOutConnectClosesTheFreshGatt() = runTest {
+    fun timedOutConnectClosesTheFreshGatt() {
         // A connect that never receives a connection event must time out and
-        // close its gatt rather than leave a zombie behind. Virtual time drives
-        // the connect timeout; no real BLE events are delivered.
+        // close its gatt. Use real time because the GATT factory runs on
+        // the transport's own executor.
         val transport = BleTransport(context, address) { device, _ ->
             ShadowBluetoothGatt.newInstance(device)
         }
-        val result = runCatching { transport.connect() }
-        advanceTimeBy(16_000L)
-        runCurrent()
+        val result = connectOnRealDispatcher(transport)
 
         assertTrue("connect must time out with no connection event", result.isFailure)
         assertTrue(result.exceptionOrNull() is TransportException)
+        assertEquals("GATT operation 'connect' timed out", result.exceptionOrNull()?.message)
         assertEquals("timed-out connect must close the gatt", 1, FakeBluetoothGattShadow.closeCount)
         assertEquals(1, FakeBluetoothGattShadow.disconnectCount)
         assertFalse(transport.linkUp.value)

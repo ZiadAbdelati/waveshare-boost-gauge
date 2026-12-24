@@ -2486,3 +2486,9 @@ well when ESP-IDF resolved Kconfig-dependent components. The newer package
 replaced the 9.4.0 headers the project's GIF wrapper expects. Track the
 v1.1.6 build's component lock and use IDF Component Manager 2.5.0 on the
 hosted runner. The workflow checks for lockfile drift after the build.
+
+Android's GATT timeout test now drives the real timeout on the same dispatcher
+used by the other lifecycle tests. Its former virtual clock could expire before
+the real BLE executor assigned the test GATT, so the teardown assertion depended
+on thread scheduling. The test still checks the timeout message, disconnect
+and close calls, and down link state.
