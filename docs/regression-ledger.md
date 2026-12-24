@@ -2480,3 +2480,9 @@ against the consolidated bundle. A release tag must agree with `version.txt`.
 The Actions bundle can be tested before publication. When the Android signing
 secret is used, CI checks that the APK carries the existing published certificate.
 Physical verification stays in the release gates.
+
+The initial Linux build resolved LVGL 9.4.0, then selected LVGL 9.6.1 as
+well when ESP-IDF resolved Kconfig-dependent components. The newer package
+replaced the 9.4.0 headers the project's GIF wrapper expects. Track the
+v1.1.6 build's component lock and use IDF Component Manager 2.5.0 on the
+hosted runner. The workflow checks for lockfile drift after the build.

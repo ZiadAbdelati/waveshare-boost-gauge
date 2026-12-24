@@ -108,7 +108,7 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-First build fetches the Waveshare BSP and LVGL from the ESP-IDF component registry. For a stubborn flash, hold **BOOT**, tap **RESET**, start flashing, then release **BOOT** when upload begins.
+The first build fetches the Waveshare BSP and LVGL from the ESP-IDF component registry using the versions and package hashes in `dependencies.lock`. The release workflow uses IDF Component Manager 2.5.0 to resolve the same graph on Linux. For a stubborn flash, hold **BOOT**, tap **RESET**, start flashing, then release **BOOT** when upload begins.
 
 ## Building release binaries on GitHub
 

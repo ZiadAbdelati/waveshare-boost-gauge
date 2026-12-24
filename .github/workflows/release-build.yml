@@ -8,6 +8,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release-build.yml
+      - main/idf_component.yml
+      - dependencies.lock
       - tools/build_release_*.sh
       - tools/tests/test_version_consistency.py
 
@@ -29,7 +31,9 @@ jobs:
       - name: Build ESP32-S3 firmware
         run: |
           source /opt/esp/idf/export.sh
+          python -m pip install --disable-pip-version-check "idf-component-manager==2.5.0"
           tools/build_release_firmware.sh "$GITHUB_WORKSPACE/ci-firmware"
+          git diff --exit-code -- dependencies.lock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: firmware
