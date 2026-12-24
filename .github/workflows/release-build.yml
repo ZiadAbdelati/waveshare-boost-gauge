@@ -32,8 +32,9 @@ jobs:
         run: |
           source /opt/esp/idf/export.sh
           python -m pip install --disable-pip-version-check "idf-component-manager==2.5.0"
+          lock_checksum="$(sha256sum dependencies.lock)"
           tools/build_release_firmware.sh "$GITHUB_WORKSPACE/ci-firmware"
-          git diff --exit-code -- dependencies.lock
+          sha256sum --check <<< "$lock_checksum"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: firmware
