@@ -1,6 +1,6 @@
 # Network, telemetry, and clock
 
-This page documents the web control plane, the clock/RTC persistence, and the dashboard network contract. The condensed guard rails live in `AGENTS.md`; the full measurement history is in `docs/regression-ledger.md`.
+This page documents the web control plane, the clock/RTC persistence, and the dashboard network contract. See the [telemetry guardrails](maintenance/telemetry.md) and [hardware guardrails](maintenance/hardware.md); the full measurement history is in `docs/regression-ledger.md`.
 
 ## Cadence and connection contract
 

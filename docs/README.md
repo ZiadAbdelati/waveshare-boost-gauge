@@ -1,6 +1,6 @@
 # Documentation
 
-Detailed development notes, architecture, and measurements for the Boost Gauge project. The top-level `README.md` is the user-facing quick start; everything substantive lives here.
+Detailed development notes, architecture, and measurements for the Boost Gauge project. See the [project README](../README.md) for setup and the [documentation contract](CONTEXT.md) for change-specific guardrails.
 
 ## Getting started
 
@@ -18,4 +18,4 @@ Detailed development notes, architecture, and measurements for the Boost Gauge p
 
 - [Regression ledger](regression-ledger.md) — the full measurement history behind every guard rail
 
-Also see the top-level `AGENTS.md`, which carries the currently-actionable invariants (guard rails) repo-wide.
+Use the [contributor entry](../AGENTS.md) to find the owning component before editing.

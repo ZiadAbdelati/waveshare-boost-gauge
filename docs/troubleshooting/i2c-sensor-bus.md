@@ -3,7 +3,7 @@
 Bench investigation log for the ADS1115 + BMP280 bus on I2C port 0
 (SCL=GPIO18, SDA=GPIO17, 100 kHz). Kept out of the README because it is history,
 not architecture; the README states the final design and the regression ledger in
-`AGENTS.md` carries the durable lessons.
+See the [hardware guardrails](../maintenance/hardware.md) for the durable rules.
 
 ## Final state
 

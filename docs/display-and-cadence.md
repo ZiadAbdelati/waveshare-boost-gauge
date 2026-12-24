@@ -1,6 +1,6 @@
 # Display path and cadence
 
-This page documents the AMOLED bring-up invariants and the 60 Hz render contract. The currently-actionable rules also appear in condensed form in the top-level `AGENTS.md`; the measurement detail behind each rule is in `docs/regression-ledger.md`.
+This page documents the AMOLED bring-up invariants and the 60 Hz render contract. The currently-actionable rules also appear in the [display guardrails](maintenance/display.md); the measurement detail behind each rule is in `docs/regression-ledger.md`.
 
 ## AMOLED display path
 

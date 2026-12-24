@@ -1,60 +1,22 @@
-# Agent guidance
+<!-- BEGIN @agent-native/skills -->
+When using a high-cost frontier model for codebase-heavy work, use the /efficient-frontier skill always.
+<!-- END @agent-native/skills -->
 
-This repository contains ESP32-S3 AMOLED boost-gauge firmware, a web dashboard, and iOS and Android companions. The firmware uses ESP-IDF 5.5.1.
+# Boost Gauge contributor entry
 
-Current release is **`v1.1.6`**. The last hardware-verified release is **`v0.9.7`**. Physical gauge testing was waived for v1.1.5 and v1.1.6. Their evidence comes from builds, host tests, and simulators. Cite v0.9.7 or a fresh board run for physical results.
+This is the ESP32-S3 AMOLED boost gauge firmware, web dashboard, and iOS and Android companions.
 
-## Development and verification
+Current release is **`v1.1.6`**. See the [release gates](docs/maintenance/releases.md#release-gates) for verification status.
 
-- For non-trivial changes, map the affected files and symbols first and delegate independent investigation, implementation, and verification to subagents where possible. Announce file ownership, assign one editor per file, and review the resulting diff before integrating. The coordinator owns the contract, architecture, and acceptance. Subagent reports must name files touched, decisions, evidence, and remaining risks.
-- Inspect current callers, keep edits narrow, and exercise the affected path. Preserve unexpected local changes. Reuse the established implementation and regenerate derived files with their generators.
-- Read the relevant entries in [the regression ledger](docs/regression-ledger.md) before changing a guarded path. Changes to architecture or regression behavior must update the README and these guardrails in the same change. Keep measured evidence and reproducible commands in the ledger. Report the actual checks and any unverified behavior at handoff.
-- Before each commit, run `python3 tools/test_suite.py`. See [test tooling](tools/tests/README.md) for focused checks.
-- Before flashing layout changes, build the firmware renderer simulator and exercise the entire theme × unit matrix, including both pressure references when relevant. Use `./sim/build/boost_gauge_sim --stream` with `python3 tools/sim_panel.py` at `http://127.0.0.1:8787/`. For stills, use `./sim/build/boost_gauge_sim --screenshot DIR --theme <id> --unit <unit>` and `python3 sim/raw_to_png.py DIR`.
-- [App parity](apps/PARITY.md) owns companion settings and preview behavior. Read it before view work, land UI changes in both apps together, and include a parity conformance line in subagent reports. Keep companion appearance local to each device.
+Read the [development workflow](tools/CONTEXT.md) before editing. Open the contract for your task, then follow only its relevant references.
 
-## Release gates
+| Task | Start here |
+| --- | --- |
+| Firmware, panel, pressure, sensors or gauge radios | [Firmware contract](main/CONTEXT.md) |
+| Browser, embedded web assets or shared telemetry | [Web contract](web/CONTEXT.md) |
+| iPhone, Android, companion parity or phone-side BLE OTA | [Companion contract](apps/CONTEXT.md) |
+| Renderer simulation or reference screenshots | [Simulator contract](sim/CONTEXT.md) and [preview contract](preview/CONTEXT.md) |
+| Build or publish a release, or flash the car | [Release gates](docs/maintenance/releases.md#release-gates) |
+| Architecture, operating constraints or regression evidence | [Documentation contract](docs/CONTEXT.md) |
 
-- `version.txt` is the release version source. Keep the iOS XcodeGen spec and generated project in sync and have both apps mirror the release version. Run `python3 tools/tests/test_version_consistency.py --release` against the staged binaries and checksums before publishing.
-- Run `python3 tools/check_hardware_gates.py` before release or flash-to-car. Verify boot and serial errors, network access, physical cadence, transport badges, and media upload/abort/delete. Verify BLE OTA on both native clients against a real gauge, including cancellation, link loss, radio restoration, rollback, and the running version after reboot. Measure the serial BLE OTA rate. Record results in the ledger and summarize them in [release documentation](release/README.md).
-- Stage the verified app, bootloader, partition table, initial OTA data, merged full-flash image, flash helper, and refreshed `SHA256SUMS`, along with both companion artifacts. Use the merged image for a complete reset and the app image for OTA. Confirm the expected inactive slot and running version after reboot. Tag the release commit, publish all release assets except documentation-only metadata, mark the release latest, and verify published checksums.
-- Regenerate embedded web assets after editing `web/`: `python3 tools/embed_web.py web main/generated_web_assets.c main/generated_web_assets.h`. Commit the generated output with its sources. The build does not regenerate it. Verify served assets by decompressing the HTTP body before checking its contents.
-
-## Display and cadence
-
-Read [display and cadence](docs/display-and-cadence.md), [themes](docs/themes.md), and the relevant ledger rows before changing the renderer or display path.
-
-- Keep sensor sampling and physical gauge updates at 16 ms with partial refresh. Preserve shared geometry for drawing and dirty bounds. Keep the Dyno Cell wedge path, per-glyph readout invalidation, and zero-gap rules. Maintain the established theme-specific cache, layout, and zone behavior. Get user approval before trading visual quality for performance.
-- After a display-path change, run a real-board 30 s Dyno Cell demo soak with `python3 tools/check_display_cadence.py --url http://<board-ip> --seconds 30`. Require median physical render FPS ≥60 and clean serial output on the internal-DMA path. Every theme must also reach median ≥60 on the 9.789 psi/s sweep (`tools/bench_fast_motion.py sweep`) and ≥95% median demand coverage in demanded windows on the organic demo (`tools/bench_theme_matrix.py`). Zero-demand windows are idle. Restore the organic waveform after the bench and return to the real sensor. Keep `demoFastSweep` and `demoMode` independently persisted and loaded before simulation ticks.
-- Start through `boost_display_start()`. Keep DMA draw buffers internal, two 20-line production buffers, one strip per transfer, LCD queue depth 4, and two internal DMA scratch strips for region-dbuf. Keep region-dbuf as the tear-free baseline, TE toggles off by default, the QSPI clock at 80 MHz, and the internal RAM reserve for Wi-Fi and BLE. Recheck BLE init and cadence together after internal DMA changes. Use repo-owned configuration rather than editing managed components. Confirm hardware settings in generated `sdkconfig` and boot logs.
-- Apply rotation at CO5300 init after panel initialization using the repo's swap/mirror/gap mapping. Keep the adapter at rotation 0, preserve the baseline gap and touch flags, and compose touch transforms in actual driver order (mirror X, mirror Y, swap XY). Run the panel orientation test. Direct GIF push remains restricted to rotation 0 pending hardware validation.
-- Preserve the theme order in `boost_theme.c:s_defaults[]` and rebuild under the existing display lock. Use the gesture's peak excursion with 12 px tap slop and 48 px swipe threshold. Vertical swipes change theme on the boost page, horizontal swipes page between boost and TPMS, and the one-second brightness hold works on either page and over GIFs. The 2.2-second two-finger hold in `boost_page.c` opens the settings overlay, which cycles QR, Connections, and Units via horizontal swipe, consumes vertical drags, suppresses a button click after a drag, and dismisses on a fresh tap. A two-finger hold suppresses the brightness hold. Test through LVGL event dispatch.
-
-## Pressure presentation
-
-- `main/boost_units.c` and `main/boost_pressure_ref.c` own unit conversion and REL/ABS. Keep pressure wire values and gauge geometry in their canonical units. Use `/themes` for initial settings and adopt `pressureUnit` and `pressureAbsolute` from every live state sample. Validate exact unit tokens `psi`, `bar`, and `kPa` on both transports before committing changes.
-- Fold the live gauge reading within ±0.1 psi before reference adjustment and unit conversion. Vault-Tec live readings, peaks, and history extremes remain raw before conversion. Neon ring color uses the same fold without reference adjustment. Match Neon numeric ink and sign to the zone word, neutral strictly inside ±0.35 gauge psi. Invalidate on color changes even if the rounded digits stay fixed. Keep the other themes' zone decisions in gauge PSI. Absolute reference affects boost numerals and scale labels only. Seed measured ambient before scene creation, with the shared standard-atmosphere fallback when the sensor never produced a usable baseline.
-- Preserve the original PSI layouts and the established fixed slots for bar/kPa on Dyno Cell, Vault-Tec, and Big Digit. Keep Night City and Neon centered string layouts, TPMS marks content-sized, and the 16 ms Big Digit path free of per-sample heap allocation and float formatting. See the unit and REL/ABS entries in the ledger for slot anchors and measured bounds.
-
-## Telemetry and protocol parity
-
-- `main/boost_json.c` owns JSON shared across HTTP and BLE Control. Keep `web/tz.json` the canonical POSIX timezone table for web and both apps. Exercise both transports when changing a shared route.
-- Keep the WebSocket pool at three clients with one in-flight owned frame each. A fourth client must leave existing connections intact. Broadcast on sample notification at 62.5 Hz, with 50 ms as the idle timeout. Release a slot through `state_ws_release_locked()`.
-- Keep browser heartbeat at 750 ms, HTTP fallback and sparkline at 4 Hz, and WebSocket retries at 1 s. Render the live canvas on each animation frame with a 35 ms EMA, strictly newer `uptimeMs` targets, a reset after gaps greater than 1 s, and DPR capped at 2. Preserve the badges `Live · WebSocket 60 Hz`, `Live · HTTP 4 Hz`, and `Disconnected`. Disconnection requires both transports to fail. Keep browser GIF preview disabled.
-- Keep calibration diagnostics off the state stream. Poll at 2 Hz in visible Settings and 1 Hz for Night City ATM, aging the reported BMP sample in the browser. Keep the 5 Hz, 18,000-sample log ring in PSRAM. See [network and telemetry](docs/network-and-telemetry.md) for measurement procedures.
-
-## Media and OTA
-
-- [GIF playback](docs/gif-playback.md) describes the exclusive render path and teardown constraints. `boost_media_store.c` owns the raw dual-slot `media` partition. Write the committed header last after payload validation and preserve the previous GIF on failure. Reject overlapping upload/delete with HTTP 409. Browser Delete aborts and awaits an active upload before sending DELETE.
-- `boost_gauge.c` owns the widget lifecycle. Hold the display lock, wait for decoder completion, destroy the widget, then unmap. AnimatedGIF owns parsing, LZW and timing. Keep little-endian RGB565 in the decoder and software fallback, swap for direct panel writes, and preserve frame-rect/delay snapshots, padding, and deadline-paced playback. Require locked, bounded 1:1 placement with CO5300-aligned end-exclusive coordinates and allocated scratch strips for direct push. Fall back to bounded LVGL invalidation when direct push refuses.
-- `boost_ota.c` owns the single writer for HTTP and BLE plus inactive-slot validation. `boost_ble_ota.c` owns the bounded queue and 8192-byte offset ACK windows. Negotiate v2 only on explicit support and sufficient write capacity. Bound raw DEFLATE output and grant at most one block ahead. ACK EOF after flash and verify the original bytes. Preserve v1 interoperability. Require an encrypted bond and fresh local two-finger consent, flash from the worker, pause Wi-Fi and OBD only after consent, and restore them on abort. See [GATT protocol](docs/bluetooth-gatt.md) and the OTA host tests before editing either transport.
-- Key phone delta caches by whole-file SHA-256 and verify each hit. A release tag only locates a candidate. Missing or mismatched sources must allow full OTA. Bind delta BEGIN to the running image hash, limit references to that image, and verify the reconstructed target. Keep the Device info snapshot stable across long reads. NimBLE applies the offset.
-- Keep the local picker independent of GitHub. Validate the exact selected bytes on both phones before offering OTA. Keep the embedded ESP image hash distinct from the whole-file BLE digest. Allow same-version local reinstalls, warn before downgrades or unknown version order, and retain the newer-only GitHub rule. After OTA, verify the running version on a fresh link to the same gauge. A delayed iOS reconnect must never detach a replacement link or override an explicit disconnect. Retire the old iOS Bluetooth manager before automatic retry. Only the current reconnect task may publish a link or clear the task slot, and release that slot before monitoring the new link.
-
-## BLE, sensors, and clock
-
-- Mount NimBLE before registering services, then start the host. Let the host start GATT. Preserve the 40,960-byte internal DMA pre-init guard, and keep TPMS/OBD runtime-disabled by default. Persist OBD enable before applying it. Record and terminate connections arriving during disable, and adopt an existing link on `BLE_HS_EDONE`. Keep directed reconnects and shared-radio coexistence behavior in [TPMS/OBD](docs/tpms-obd.md) and the ledger.
-- Keep BLE Control's 4096-byte response cap and move blocking routes onto the driver task with heap buffers. Status stays read-only, clients poll Control state at 1 Hz, and the Log characteristic stays an eight-sample diagnostic window. Follow [GATT protocol](docs/bluetooth-gatt.md) for fragmentation and the ledger for native bonding, request ownership, CCCD recovery, and Neon write/readback behavior.
-- `boost_sensors.c` owns the 100 kHz sensor I²C bus and bus-admin mutex. Serialize recovery, scans, and RTC access. Use sample ages and fallback status to establish sensor liveness. Re-probe devices and check reconfiguration results after recovery. Preserve the existing MAP transfer function and replace the atmospheric offset on calibration. See [sensors and calibration](docs/sensors-and-calibration.md).
-- `boost_model.c` owns trusted wall time. Read a valid DS3231 before boot brightness, clear OSF on successful calibration, and boot bright if time is untrusted. Apply POSIX timezone rules and report the DST-effective offset in `/state`. Preserve the five-minute RTC disagreement guard. Both transports require only `timezoneOffsetMinutes` for `/time` and reject malformed optional fields. Native sync tries `epochMs` first and retries without it on `409 clock_rejected`. Force correction requires explicit user confirmation and still checks epoch plausibility.
-- Verify persistence after an actual reboot. Keep the 8,192-byte main stack and verify brightness and HTTP readiness with Neon persisted after changes to boot or scene construction. Have a serial recovery path for changes that can prevent boot. Keep default Wi-Fi scan dwell with NimBLE and suspend background STA scans/reconnects while SoftAP clients are connected.
+The [repository map](CONTEXT.md) shows how these areas connect.

@@ -7,8 +7,7 @@ feels and is not caught by the HTTP/telemetry gates, so this test pins the exact
 values in source. The authoritative QR hold is QR_HOLD_MS (2200 ms) in
 main/boost_page.c: it matches the regression ledger ("Two-finger QR (2.2 s
 hold)", 2026-08-14/15) and the hardware-verified CST9217 two-point read. The
-AGENTS.md top-of-file prose says "3 s" - that is known documentation drift,
-reported as informational, not asserted.
+display guardrails are also checked for a stale three-second hold description.
 
 Also asserts the TPMS capsule grow contract (ledger 2026-08-15) in both
 firmware (main/boost_tpms_ui.c) and the web mirror (web/app.js).
@@ -26,7 +25,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE_C = REPO_ROOT / "main" / "boost_page.c"
 TPMS_UI_C = REPO_ROOT / "main" / "boost_tpms_ui.c"
 WEB_APP_JS = REPO_ROOT / "web" / "app.js"
-AGENTS_MD = REPO_ROOT / "AGENTS.md"
+DISPLAY_GUARDRAILS = REPO_ROOT / "docs" / "maintenance" / "display.md"
 
 
 class Result:
@@ -89,12 +88,10 @@ def main() -> int:
     m = re.search(r"const\s+TPMS_CAPSULE_GROW\s*=\s*2\s*;", app_js)
     result.check(bool(m), "web/app.js TPMS_CAPSULE_GROW = 2")
 
-    # Informational: AGENTS.md top-of-file says "for 3 s" while source+ledger say
-    # 2.2 s. This is documentation drift to fix; the test does not fail on it.
-    agents = source_text(AGENTS_MD)
-    if re.search(r"for 3 s", agents):
-        print("WARN: AGENTS.md prose says 'for 3 s' but QR_HOLD_MS == 2200 ms "
-              "(ledger/source are authoritative); documentation drift - update AGENTS.md")
+    # Keep the historical stale-prose warning on the document that owns the rule.
+    if re.search(r"for 3 s", source_text(DISPLAY_GUARDRAILS)):
+        print("WARN: display guardrails say 'for 3 s' but QR_HOLD_MS == 2200 ms "
+              "(ledger/source are authoritative). Update docs/maintenance/display.md.")
 
     # --- Overlay gesture wiring (ledger 2026-10-05) ---------------------------
     # The fix that made the settings overlay swipeable is a set of EVENT

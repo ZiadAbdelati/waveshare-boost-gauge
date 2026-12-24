@@ -41,7 +41,7 @@ preview/doto*.png
 .pi-subagents/
 
 # Bench capture outputs (reproducible with tools/bench_fast_motion.py and
-# tools/bench_theme_matrix.py; the summaries live in AGENTS.md). Keeping them
+# tools/bench_theme_matrix.py; the summaries live in docs/regression-ledger.md). Keeping them
 # tracked made a plain `git status`/branch diff show +10k lines of telemetry.
 crossings-*.json
 fast_motion_sweep_results.json

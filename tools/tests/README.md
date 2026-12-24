@@ -1,7 +1,7 @@
 # Boost Gauge regression tests
 
-Two runners keep the AGENTS.md guard rails and the regression ledger
-(`docs/regression-ledger.md`) executable:
+These runners check the [engineering guardrails](../../docs/CONTEXT.md) and
+[regression ledger](../../docs/regression-ledger.md).
 
 | Runner | When | What it verifies |
 |---|---|---|
@@ -42,7 +42,7 @@ driver's own 10 s post-disconnect delay is part of the behaviour it exercises.
 | `test_theme_store_invariants.py` | `s_defaults[]` order + names; sport-cluster token absence; `demoFastSweep` persisted separately from `demoMode` (`demo_fast_sweep` vs `demo_mode`) and never reset by `boost_sim_init()`; firmware/mock/sim order agreement |
 | `test_nvs_key_inventory.py` | Every NVS key has an ESP_OK-gated restore (absent → default) and the ledger bounds: tpms low/stale, brightness 0-100, `BOOST_PXSHIFT_SEC_*` 30-3600, rotation 0/90/180/270, vignette ≤90, neon layout/preset clamp, saved-count ≤5, MAP supply and calibration schema gating, `app_ble` default off |
 | `test_network_semantics.py` | `BOOST_NET_MAX_SAVED == 5`, scan/reconnect suspension while AP clients connected or STA has IP, timer-only auto-reconnect backoff, `BOOST_AP_PASSWORD == "boost1234"`, AP SSID `BoostGauge-%02X%02X`, QR payload format, saved-list MRU/DELETE semantics |
-| `test_gesture_constants.py` | `TAP_SLOP_PX 12`, `SWIPE_MIN_PX 48`, 4:5 ratio classifier expressions, `HOLD_DIM_MS 1000`, `QR_HOLD_MS 2200` (ledger/source; AGENTS.md top-text "3 s" is flagged as doc drift), `TPMS_CAPSULE_GROW 2` in firmware + web mirror |
+| `test_gesture_constants.py` | `TAP_SLOP_PX 12`, `SWIPE_MIN_PX 48`, 4:5 ratio classifier expressions, `HOLD_DIM_MS 1000`, `QR_HOLD_MS 2200` (ledger and source, with a stale-prose warning), `TPMS_CAPSULE_GROW 2` in firmware + web mirror |
 | `test_cadence_guard_math.py` | Pass/fail math of `check_display_cadence.py` (warmup, median ≥60, 59/60 edges, insufficient samples) and `bench_theme_matrix.py` demand coverage (≥95%, zero-demand idle, per-window cap) cross-checked against the real modules on synthetic samples |
 | `test_readout_deadzone.py` | dyno-cell readout ±0.1 psi dead zone: fold shape in `arc_readout_display_psi()` (boost_gauge.c) and `arcReadoutDisplayPsi()` (web/app.js), firmware/web band equality, edge-value reference table (incl. the sign-at-edge case a one-band shift would corrupt), wedge/zone excluded from the band, BLE-coex scan contract (default dwell at both `esp_wifi_scan_start(&)` sites, `WIFI_SCAN_ACTIVE_*` gone, background-scan retry); Neon zone colour/id fold (2026-09-09): `neon_zone_rgb`/`neon_zone_id` reference `boost_readout_display_psi` with no raw-`0.05` zone threshold left at those sites, web `neonZoneDisplayPsi` delegates (no second band constant) and both `drawNeonGauge` zone sites consume it |
 | `test_sim_panel.py` | `sim/main.c --stream` harness behind `tools/sim_panel.py`: stdout is pure BGFR framing (a leaked firmware log line desyncs it), 466x466 frames with `w*h*4` bytes, a `unit` command actually alters the rendered pixels, and `quit` exits rc 0. SKIPs when the sim binary is not built |

@@ -1,0 +1,6 @@
+# Telemetry and protocol parity
+
+- [`main/boost_json.c`](../../main/boost_json.c) owns JSON shared across HTTP and BLE Control. Keep [`web/tz.json`](../../web/tz.json) the canonical POSIX timezone table for web and both apps. Exercise both transports when changing a shared route.
+- Keep the WebSocket pool at three clients with one in-flight owned frame each. A fourth client must leave existing connections intact. Broadcast on sample notification at 62.5 Hz, with 50 ms as the idle timeout. Release a slot through `state_ws_release_locked()`.
+- Keep browser heartbeat at 750 ms, HTTP fallback and sparkline at 4 Hz, and WebSocket retries at 1 s. Render the live canvas on each animation frame with a 35 ms EMA, strictly newer `uptimeMs` targets, a reset after gaps greater than 1 s, and DPR capped at 2. Preserve the badges `Live · WebSocket 60 Hz`, `Live · HTTP 4 Hz`, and `Disconnected`. Disconnection requires both transports to fail. Keep browser GIF preview disabled.
+- Keep calibration diagnostics off the state stream. Poll at 2 Hz in visible Settings and 1 Hz for Night City ATM, aging the reported BMP sample in the browser. Keep the 5 Hz, 18,000-sample log ring in PSRAM. See [network and telemetry](../network-and-telemetry.md) for measurement procedures.

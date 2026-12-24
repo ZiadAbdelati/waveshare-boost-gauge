@@ -1,11 +1,9 @@
 # Regression ledger (full history)
 
-The operating manual lives in [../AGENTS.md](../AGENTS.md). This file is the
-verbatim chronological record of bugs, experiments, measurements and the
-guards they produced; it was extracted from AGENTS.md on 2026-08-14 so the
-manual could stay short while nothing was lost. Do not add new rows here unless
-you are also reflecting the resulting invariant in the condensed guard rails in
-AGENTS.md.
+The [contributor entry](../AGENTS.md) routes to the current [engineering guardrails](CONTEXT.md).
+This ledger records bugs, experiments, measurements, and the rules they produced. It
+was extracted from AGENTS.md on 2026-08-14. When adding a row, reflect the resulting
+invariant in the relevant guardrail.
 
 Many rows below are executable through the regression runners: the host suite
 in `tools/tests/` (run via `python3 tools/test_suite.py`) and the hardware
@@ -2492,3 +2490,18 @@ used by the other lifecycle tests. Its former virtual clock could expire before
 the real BLE executor assigned the test GATT, so the teardown assertion depended
 on thread scheduling. The test still checks the timeout message, disconnect
 and close calls, and down link state.
+
+## 2026-12-24 — Android upgrades from GitHub-built APKs
+
+The [first build with the release signing secret](https://github.com/ZiadAbdelati/waveshare-boost-gauge/actions/runs/51541427847)
+passed the signer and release artifact gates. After downloading the bundle,
+`shasum -a 256 -c SHA256SUMS` matched all ten files. The bundled APK had the
+same package ID and signing certificate as the published v1.1.5 and v1.1.6
+APKs, checked with `aapt2 dump badging` and `apksigner verify --print-certs`.
+
+On an isolated API 31 emulator, install the v1.1.5 APK with `adb install` and
+write a test file with `adb shell run-as com.boostgauge.app`. Upgrade to the
+CI APK with `adb install -r`, then install the released v1.1.6 APK and replace
+it with the CI APK again using the same command. Both paths reached version
+1.1.6 build 18 and preserved the file in the app data directory. Use the
+[release workflow](maintenance/releases.md) for subsequent packaging.

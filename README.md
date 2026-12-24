@@ -114,9 +114,9 @@ The first build fetches the Waveshare BSP and LVGL from the ESP-IDF component re
 
 Run **Build release binaries** from the [Actions tab](https://github.com/ZiadAbdelati/waveshare-boost-gauge/actions/workflows/release-build.yml), or push a new `vMAJOR.MINOR.PATCH` tag. The workflow builds the ESP32-S3 firmware, Android APK, and unsigned iOS packages. Download the verified `BoostGauge-v…-release-assets` bundle from the run. It includes `SHA256SUMS` and is retained for 14 days.
 
-A draft GitHub Release is optional. Complete the [release gates](AGENTS.md#release-gates) before publishing the bundle. If you run the extracted flash helper locally, use `bash flash.sh` or restore its executable bit.
+A draft GitHub Release is optional. Complete the [release gates](docs/maintenance/releases.md#release-gates) before publishing the bundle. If you run the extracted flash helper locally, use `bash flash.sh` or restore its executable bit.
 
-To build an Android APK that updates existing installs, set the Actions secret `ANDROID_DEBUG_KEYSTORE_BASE64` to the base64-encoded existing BoostGauge Android keystore. Builds on `main` and release tags that use the secret verify the APK signer against the published signing certificate. Builds without it use a temporary key and are for testing on fresh installs.
+This repository has the `ANDROID_DEBUG_KEYSTORE_BASE64` Actions secret configured with the existing BoostGauge Android keystore. Builds on `main` and release tags use it and verify the APK signer against the published certificate. Pull request builds use a temporary key and are for testing on fresh installs.
 
 ## Themes
 
@@ -134,15 +134,7 @@ In the Android app, tap a theme name to activate it or its arrow to preview and 
 
 ## Project layout
 
-```text
-main/       ESP-IDF firmware
-web/        dashboard sources embedded into firmware
-tools/      asset, mock, benchmark, and cadence utilities
-sim/        host LVGL simulator
-release/    prebuilt firmware
-docs/       technical documentation and measurements
-preview/    simulator reference renders
-```
+The [repository map](CONTEXT.md) shows where the firmware, dashboard, companion apps, and release tooling live. Start with the [contributor guide](AGENTS.md) when making changes.
 
 ## Documentation
 
