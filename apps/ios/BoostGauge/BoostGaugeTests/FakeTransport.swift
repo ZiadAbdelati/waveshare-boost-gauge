@@ -10,13 +10,15 @@ class FakeTransport: GaugeTransport {
     /// 200 retry on one route.
     var responseQueues: [String: [Resp]] = [:]
     var stream: AsyncStream<Result<Data, Error>>?
-    var recordedMethods: [String] = []
-    var recordedPaths: [String] = []
-    var recordedBodies: [[String: Any]] = []
+    // Theme, config and state GETs arrive concurrently.
+    private let lock = NSLock()
+    private var requests: [(method: String, path: String, body: [String: Any]?)] = []
+    var recordedMethods: [String] { lock.withLock { requests.map { $0.method } } }
+    var recordedPaths: [String] { lock.withLock { requests.map { $0.path } } }
+    var recordedBodies: [[String: Any]] { lock.withLock { requests.compactMap { $0.body } } }
 
     func get(_ path: String) async throws -> Resp {
-        recordedMethods.append("GET")
-        recordedPaths.append(path)
+        lock.withLock { requests.append(("GET", path, nil)) }
         guard let response = responses[path] else {
             throw URLError(.resourceUnavailable)
         }
@@ -24,9 +26,7 @@ class FakeTransport: GaugeTransport {
     }
 
     func send(_ method: String, path: String, body: [String: Any]) async throws -> Resp {
-        recordedMethods.append(method)
-        recordedPaths.append(path)
-        recordedBodies.append(body)
+        lock.withLock { requests.append((method, path, body)) }
         if var queue = responseQueues[path], !queue.isEmpty {
             let response = queue.removeFirst()
             responseQueues[path] = queue

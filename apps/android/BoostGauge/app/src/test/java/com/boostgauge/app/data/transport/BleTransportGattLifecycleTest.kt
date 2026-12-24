@@ -1,5 +1,7 @@
 package com.boostgauge.app.data.transport
 
+import android.Manifest
+import android.app.Application
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
@@ -19,11 +21,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBluetoothGatt
 import org.robolectric.Shadows.shadowOf
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 
 /**
@@ -38,7 +36,6 @@ import kotlinx.coroutines.withContext
  * steps fire their callbacks immediately, so connect() completes without a
  * radio and the teardown paths can be asserted on.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows = [FakeBluetoothGattShadow::class], sdk = [33])
 class BleTransportGattLifecycleTest {
@@ -50,6 +47,8 @@ class BleTransportGattLifecycleTest {
     fun setUp() {
         FakeBluetoothGattShadow.reset()
         FakeBluetoothGattShadow.service = boostService()
+        shadowOf(ApplicationProvider.getApplicationContext<Application>())
+            .grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
     }
 
     @After
@@ -146,21 +145,39 @@ class BleTransportGattLifecycleTest {
     }
 
     @Test
-    fun timedOutConnectClosesTheFreshGatt() = runTest {
+    fun timedOutConnectClosesTheFreshGatt() {
         // A connect that never receives a connection event must time out and
-        // close its gatt rather than leave a zombie behind. Virtual time drives
-        // the connect timeout; no real BLE events are delivered.
+        // close its gatt. Use real time because the GATT factory runs on
+        // the transport's own executor.
         val transport = BleTransport(context, address) { device, _ ->
             ShadowBluetoothGatt.newInstance(device)
         }
-        val result = runCatching { transport.connect() }
-        advanceTimeBy(16_000L)
-        runCurrent()
+        val result = connectOnRealDispatcher(transport)
 
         assertTrue("connect must time out with no connection event", result.isFailure)
         assertTrue(result.exceptionOrNull() is TransportException)
+        assertEquals("GATT operation 'connect' timed out", result.exceptionOrNull()?.message)
         assertEquals("timed-out connect must close the gatt", 1, FakeBluetoothGattShadow.closeCount)
         assertEquals(1, FakeBluetoothGattShadow.disconnectCount)
         assertFalse(transport.linkUp.value)
+    }
+
+    @Test
+    fun lostBackgroundStatusNotificationDoesNotStarveForegroundControlRequest() = runBlocking {
+        FakeBluetoothGattShadow.answerAfterFirstWrite = true
+        val transport = newTransport()
+        try {
+            connectOnRealDispatcher(transport).getOrThrow()
+            assertTrue(
+                "the automatic status poll should issue a Control write",
+                FakeBluetoothGattShadow.firstControlWrite.await(3, java.util.concurrent.TimeUnit.SECONDS),
+            )
+            // No response to the first /state. A normal request timeout is 20 s.
+            val response = kotlinx.coroutines.withTimeout(5_000L) { transport.get("themes") }
+            assertEquals(200, response.status)
+            assertEquals(2, FakeBluetoothGattShadow.controlWriteCount)
+        } finally {
+            transport.close()
+        }
     }
 }

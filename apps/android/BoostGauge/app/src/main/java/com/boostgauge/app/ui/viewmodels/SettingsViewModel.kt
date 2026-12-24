@@ -177,6 +177,7 @@ class SettingsViewModel(
     val transportSelection: StateFlow<TransportSelection> = selection
     val connectionStatus: StateFlow<ConnectionStatus> = repository.connectionStatus
     val reconnectAttempt: StateFlow<Int?> = repository.reconnectAttempt
+    val connectionError: StateFlow<String?> = repository.lastError
     val status: StateFlow<Status?> = repository.status
 
     init {
@@ -535,12 +536,13 @@ class SettingsViewModel(
     fun connectSavedGauge() {
         val saved = selection.value
         if (saved.bleAddress.isBlank()) return
-        connectBle(BleScanResult(saved.bleAddress, saved.bleName.ifBlank { "BoostGauge" }))
+        val rediscovered = state.value.scannedDevices.firstOrNull { it.address.equals(saved.bleAddress, ignoreCase = true) }
+        connectBle(rediscovered ?: BleScanResult(saved.bleAddress, saved.bleName.ifBlank { "BoostGauge" }))
     }
 
     fun scanForDevices() {
         viewModelScope.launch {
-            _state.update { it.copy(scanning = true, error = null) }
+            _state.update { it.copy(scanning = true, scanCompleted = false, scannedDevices = emptyList(), error = null) }
             runCatching { scanDevices() }
                 .onSuccess { devices ->
                     _state.update { it.copy(scanning = false, scanCompleted = true, scannedDevices = devices) }
@@ -549,7 +551,7 @@ class SettingsViewModel(
                     _state.update {
                         it.copy(
                             scanning = false,
-                            scanCompleted = true,
+                            scanCompleted = false,
                             scannedDevices = emptyList(),
                             error = e.message ?: "scan failed",
                         )

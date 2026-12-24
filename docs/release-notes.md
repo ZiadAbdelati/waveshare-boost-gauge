@@ -5,6 +5,44 @@ The latest release notes also ship in `release/` (see `release/README.md`). Preb
 > Notes for v0.9.x live in `release/README.md` and `docs/regression-ledger.md`;
 > this file resumes at v1.0.0.
 
+## v1.1.6
+
+BLE updates now support compressed and pipelined full transfers and phone-generated deltas on compatible gauges. iOS can recover a stale connection after OTA. The Neon readout color matches its ATMO label. Android build 18 and iOS build 16 accompanied the original release. The refreshed iOS build 17 retires stale Bluetooth managers and retries by scanning for the saved gauge. Physical hardware testing was waived.
+
+## v1.1.5
+
+**One Wi-Fi or USB update is required.** If your gauge runs v1.1.4 or earlier, install this release using `boost_gauge.bin` through the web dashboard or flash over USB. Once v1.1.5 is running, you can reinstall it over Bluetooth with the updated companion app.
+
+- **Local files.** In **Settings → About**, tap **Choose firmware file…** and select a trusted `.bin` from your phone. To test a reinstall, use this release’s `boost_gauge.bin`. The app checks the chip, application, image structure and embedded checksums before you can install. These checks cannot authenticate the author. Older firmware may remove Bluetooth updates and require Wi-Fi or USB to recover.
+- **Phone downloads.** Settings → About checks GitHub and downloads newer gauge firmware on the phone. Both apps verify the application name, version and SHA-256 before offering installation.
+- **Bluetooth installation.** Park and keep the gauge powered. Choose **Install via Bluetooth**, then briefly tap the gauge with two fingers within 15 seconds. Gauge Wi-Fi and OBD pause during transfer. Keep the app open while the gauge verifies the image and restarts. If interrupted before validation, retry from the beginning.
+- **Appearance.** A single sun or moon in the upper right of Settings switches modes. Both apps remember the choice and keep the tab titles aligned.
+
+Firmware and both apps use version 1.1.5. The refreshed Android app is build 17 and iOS is build 15. The gauge firmware is unchanged. The iOS packages are unsigned and require signing before installation.
+
+**Verification limits.** No physical gauge run for this version. Bluetooth update speed, radio recovery, installation and reboot on the gauge, and wireless CarPlay coexistence remain unverified. v0.9.7 is the last release with recorded physical verification.
+
+## v1.1.4
+
+- **Android Bluetooth.** The in-app scanner now identifies BoostGauge using the
+  advertised service or the current scan response name. Head units get time to
+  complete pairing before the app decides the attempt failed.
+- **Android Themes.** Theme edits preview immediately and keep their latest
+  values during BLE writes. Neon menus fit longer names on one line, the
+  preview stays centered, and the Themes and Logs headers align with the
+  other pages.
+- **iOS Themes.** Bounded BLE requests and a readback after a lost reply keep
+  the editor responsive. A delayed response can no longer overwrite newer
+  edits. The preview follows the theme being edited.
+- **Both apps.** Settings → Appearance offers System, Light, and Dark.
+  The preference is stored on each device.
+- **Gauge firmware.** Dyno Cell keeps the original unlit track color when
+  True Black is on.
+
+Firmware and both apps use version 1.1.4. Android is build 15 and iOS is
+build 13. This release was verified on the host and in simulators. Physical
+gauge testing was waived for this release.
+
 ## v1.1.3
 
 **The OBD2 BLE switch comes back when you turn it back on.**

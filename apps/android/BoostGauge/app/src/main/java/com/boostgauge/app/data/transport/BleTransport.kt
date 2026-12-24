@@ -19,10 +19,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import com.boostgauge.app.data.FirmwareImage
 import com.boostgauge.app.data.api.ApiJson
+import com.boostgauge.app.data.hexDigest
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,6 +64,7 @@ object GaugeGatt {
     val status: UUID = UUID.fromString("b6a00002-0000-4000-8000-00000000b6a0")
     val log: UUID = UUID.fromString("b6a00003-0000-4000-8000-00000000b6a0")
     val deviceInfo: UUID = UUID.fromString("b6a00004-0000-4000-8000-00000000b6a0")
+    val ota: UUID = UUID.fromString("b6a00005-0000-4000-8000-00000000b6a0")
     val clientCharacteristicConfig: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 }
 
@@ -218,50 +222,49 @@ class AndroidBondOperations(private val context: Context) : BondOperations {
     }.getOrDefault(false)
 
     override suspend fun awaitBondState(device: BluetoothDevice, target: Int, timeoutMs: Long) {
-        awaitBondUntil(device, timeoutMs) { it == target }
+        awaitBondUntil(device, timeoutMs) { state, _ -> state == target }
     }
 
     override suspend fun awaitBondSettled(device: BluetoothDevice, timeoutMs: Long) {
-        awaitBondUntil(device, timeoutMs) {
-            it == BluetoothDevice.BOND_BONDED || it == BluetoothDevice.BOND_NONE
+        // createBond() is asynchronous. The initial NONE snapshot can predate
+        // BONDING, so only a transition back to NONE represents failure.
+        awaitBondUntil(device, timeoutMs) { state, previous ->
+            state == BluetoothDevice.BOND_BONDED ||
+                (state == BluetoothDevice.BOND_NONE && previous == BluetoothDevice.BOND_BONDING)
         }
     }
 
-    private suspend fun awaitBondUntil(device: BluetoothDevice, timeoutMs: Long, done: (Int) -> Boolean) {
-        try {
-            withTimeout(timeoutMs) {
-                suspendCancellableCoroutine<Unit> { cont ->
-                    if (done(device.bondState)) {
-                        cont.resumeWith(Result.success(Unit))
-                        return@suspendCancellableCoroutine
-                    }
-                    val receiver = object : BroadcastReceiver() {
-                        override fun onReceive(context: Context, intent: Intent) {
-                            if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
-                            val extra = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                            } else {
-                                @Suppress("DEPRECATION")
-                                intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                            }
-                            if (extra?.address != device.address) return
-                            val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, device.bondState)
-                            if (done(state)) {
-                                runCatching { context.unregisterReceiver(this) }
-                                cont.resumeWith(Result.success(Unit))
-                            }
-                        }
-                    }
-                    context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
-                    cont.invokeOnCancellation {
-                        runCatching { context.unregisterReceiver(receiver) }
-                    }
+    private suspend fun awaitBondUntil(
+        device: BluetoothDevice,
+        timeoutMs: Long,
+        done: (state: Int, previous: Int) -> Boolean,
+    ) {
+        val settled = CompletableDeferred<Unit>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                val extra = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                 }
+                if (extra?.address != device.address) return
+                val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                val previous = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                if (done(state, previous)) settled.complete(Unit)
             }
-        } catch (e: TimeoutCancellationException) {
-            // Never let a bond timeout masquerade as coroutine cancellation:
-            // the repository reconnect loop dies forever on CancellationException.
-            throw TransportException("bond state did not settle within ${timeoutMs} ms", e)
+        }
+        // Register before sampling so a fast completion cannot fall between
+        // the state check and registration. Both paths may see the same event.
+        context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        try {
+            if (done(device.bondState, BluetoothDevice.ERROR)) return
+            if (withTimeoutOrNull(timeoutMs) { settled.await() } == null) {
+                throw TransportException("bond state did not settle within ${timeoutMs} ms")
+            }
+        } finally {
+            context.unregisterReceiver(receiver)
         }
     }
 }
@@ -320,6 +323,7 @@ class BleTransport(
         Thread(r, "boost-ble").apply { isDaemon = true }
     }.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + bleDispatcher)
+    @Volatile private var otaReplies: Channel<ByteArray>? = null
     private val events = Channel<GattEvent>(Channel.UNLIMITED)
 
     private val mutex = Mutex()
@@ -347,6 +351,8 @@ class BleTransport(
     override val statusLine: StateFlow<String?> = _statusLine.asStateFlow()
 
     private val _linkUp = MutableStateFlow(false)
+    private val _linkGeneration = MutableStateFlow(0L)
+    internal val linkGeneration = _linkGeneration.asStateFlow()
 
     /** True while the GATT link is established (see BleGaugeTransport.linkUp). */
     override val linkUp: StateFlow<Boolean> = _linkUp.asStateFlow()
@@ -369,7 +375,7 @@ class BleTransport(
                 } else {
                     linkReady = false
                     _linkUp.value = false
-                    failAll("gauge disconnected")
+                    failAll("Gauge disconnected (GATT status ${event.status})")
                     // A dropped link is a ZOMBIE unless the client is torn down
                     // for good: disconnect() alone leaves the ACL up, so the
                     // board never restarts advertising and the next reconnect
@@ -387,11 +393,12 @@ class BleTransport(
             }
             is GattEvent.ServicesDiscovered -> completeWait("discover", event)
             is GattEvent.MtuChanged -> {
-                if (event.mtu in 23..517) mtu = event.mtu
+                if (event.status == BluetoothGatt.GATT_SUCCESS && event.mtu in 23..517) mtu = event.mtu
                 completeWait("mtu", event)
             }
             is GattEvent.CharacteristicChanged -> {
                 when (event.characteristic.uuid) {
+                    GaugeGatt.ota -> otaReplies?.trySend(event.value)
                     GaugeGatt.control -> handleControlNotify(event.value)
                     else -> Unit
                 }
@@ -448,6 +455,7 @@ class BleTransport(
     }
 
     private fun failAll(message: String) {
+        otaReplies?.close(TransportException(message))
         val failure = TransportException(message)
         pendingWaits.values.forEach { it.resumeWith(Result.failure(failure)) }
         pendingWaits.clear()
@@ -520,6 +528,7 @@ class BleTransport(
             }
 
             runCatching {
+                mtu = 23
                 await("mtu", MTU_TIMEOUT_MS, start = { g.requestMtu(MTU_TARGET) }) {
                     it is GattEvent.MtuChanged
                 }
@@ -543,6 +552,7 @@ class BleTransport(
             enableNotifyWithStaleBondRecovery(device, control)
             linkReady = true
             _linkUp.value = true
+            _linkGeneration.value += 1
             startStatusPoll()
         } catch (error: Throwable) {
             // A failed or aborted connect must release the freshly created gatt
@@ -569,7 +579,21 @@ class BleTransport(
         statusPollJob?.cancel()
         statusPollJob = scope.launch {
             while (isActive) {
-                if (linkReady) runCatching { get("state") }
+                if (linkReady) {
+                    // This background probe must not monopolize the serialized
+                    // Control channel when a notification is lost. The next
+                    // 1 Hz poll is its retry; foreground requests keep their
+                    // normal transport timeout and retry policy.
+                    withTimeoutOrNull(STATUS_POLL_REQUEST_TIMEOUT_MS) {
+                        try {
+                            get("state")
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // The next background poll retries this snapshot.
+                        }
+                    }
+                }
                 delay(STATUS_POLL_MS)
             }
         }
@@ -590,16 +614,11 @@ class BleTransport(
             PackageManager.PERMISSION_GRANTED
 
     private suspend fun attemptBond(device: BluetoothDevice) {
-        if (bondOps.bondState(device) == BluetoothDevice.BOND_BONDED) return
-        if (!hasBondPermission()) return
-        val created = bondOps.createBond(device)
-        if (created) {
-            try {
-                bondOps.awaitBondSettled(device, BOND_TIMEOUT_MS)
-            } catch (t: Throwable) {
-                // Best-effort bonding; an encrypted service may still reject reads/writes.
-                // The encrypted-link check after discovery owns the real gate.
-            }
+        if (!hasBondPermission()) throw TransportException("Bluetooth connect permission missing")
+        val state = bondOps.bondState(device)
+        if (state == BluetoothDevice.BOND_BONDED) return
+        if (state == BluetoothDevice.BOND_BONDING || bondOps.createBond(device)) {
+            bondOps.awaitBondSettled(device, BOND_TIMEOUT_MS)
         }
     }
 
@@ -616,6 +635,11 @@ class BleTransport(
         characteristic: BluetoothGattCharacteristic,
     ) {
         var recovered = false
+        // Some stacks initiate pairing themselves during GATT setup.
+        // Never remove keys while that new pairing is still in progress.
+        if (bondOps.bondState(device) == BluetoothDevice.BOND_BONDING) {
+            bondOps.awaitBondSettled(device, BOND_TIMEOUT_MS)
+        }
         if (!bondOps.isLinkEncrypted(device)) {
             recoverStaleBond(device)
             recovered = true
@@ -673,6 +697,54 @@ class BleTransport(
             it is GattEvent.DescriptorWritten &&
                 it.descriptor.characteristic.uuid == characteristic.uuid &&
                 it.status == BluetoothGatt.GATT_SUCCESS
+        }
+    }
+
+    internal suspend fun readDeltaBaseDigest(): String? = mutex.withLock {
+        deltaBaseDigest(readValue(requireDeviceInfo()), mtu)
+    }
+
+    // The same mutex guards every Control request, status poll and long read.
+    // Keep it for the entire transfer, including notification setup and cleanup.
+    internal suspend fun installFirmware(
+        image: FirmwareImage,
+        deltaBase: FirmwareImage?,
+        expectedLinkGeneration: Long,
+        progress: (Int) -> Unit,
+    ) = mutex.withLock {
+        withContext(bleDispatcher) {
+            val g = requireGatt()
+            check(linkGeneration.value == expectedLinkGeneration) {
+                "Gauge connection changed. Review the firmware and try again."
+            }
+            val ota = g.getService(GaugeGatt.service)?.getCharacteristic(GaugeGatt.ota)
+                ?: error("Install a BLE OTA capable version over Wi-Fi first.")
+            val deviceInfo = readValue(requireDeviceInfo())
+            val compressedOta = supportsCompressedOta(deviceInfo, mtu)
+            val source = deltaBase?.takeIf { it.digest.hexDigest() == deltaBaseDigest(deviceInfo, mtu) }
+            enableNotify(ota)
+            val replies = Channel<ByteArray>(4)
+            otaReplies = replies
+            try {
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                transferFirmware(image, mtu, write = { bytes ->
+                    check(g === gatt && linkReady) { "Gauge disconnected" }
+                    await("write:${ota.uuid}", WRITE_TIMEOUT_MS, start = {
+                        val mode = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            g.writeCharacteristic(ota, bytes, mode) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                        } else {
+                            ota.writeType = mode
+                            ota.value = bytes
+                            g.writeCharacteristic(ota)
+                        }
+                    }) { it is GattEvent.CharacteristicWritten && it.status == BluetoothGatt.GATT_SUCCESS }
+                }, receive = { replies.receive() }, progress = progress, compressedOta = compressedOta, deltaBase = source)
+            } finally {
+                otaReplies = null
+                replies.close()
+                runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+            }
         }
     }
 
@@ -899,8 +971,18 @@ class BleTransport(
         private const val BOND_TIMEOUT_MS = 15_000L
         private const val BOND_NONE_TIMEOUT_MS = 5_000L
         private const val STATUS_POLL_MS = 1_000L
+        private const val STATUS_POLL_REQUEST_TIMEOUT_MS = 3_000L
         private val RETRY_DELAYS_MS = longArrayOf(0L, 200L, 800L, 1_500L, 2_500L)
     }
+}
+
+// The service is in the primary packet and the name in the scan response.
+// BluetoothDevice.name comes from Android's cache and can describe an old peer.
+internal fun gaugeScanResult(result: ScanResult): BleScanResult? {
+    val record = result.scanRecord ?: return null
+    val matchesService = record.serviceUuids?.any { it.uuid == GaugeGatt.service } == true
+    if (!matchesService && record.deviceName != "BoostGauge") return null
+    return BleScanResult(result.device.address, "BoostGauge")
 }
 
 @SuppressLint("MissingPermission")
@@ -918,15 +1000,8 @@ class BleScanner(private val context: Context) {
             .build()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val device = result.device
-                val name = device.name
-                val matchesService = result.scanRecord?.serviceUuids
-                    ?.any { it.equals(ParcelUuid(GaugeGatt.service)) } == true
-                if (name == "BoostGauge" || matchesService) {
-                    if (results.none { it.address == device.address }) {
-                        results += BleScanResult(device.address, name ?: "BoostGauge")
-                    }
-                }
+                val gauge = gaugeScanResult(result) ?: return
+                if (results.none { it.address == gauge.address }) results += gauge
             }
 
             override fun onBatchScanResults(resultsList: List<ScanResult>) {

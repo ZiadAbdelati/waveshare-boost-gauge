@@ -15,6 +15,40 @@ final class SimAcceptanceUITests: XCTestCase {
         usleep(300_000)
     }
 
+    func testTabTitleAlignment() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-e2eSimBle", "-e2eTab", "settings"]
+        app.launch()
+
+        func titleFrame(_ title: String) -> CGRect {
+            let label = app.navigationBars[title].staticTexts[title].firstMatch
+            XCTAssertTrue(label.waitForExistence(timeout: 15), title)
+            let frame = label.frame
+            print("Title frame", title, frame)
+            return frame
+        }
+
+        let settings = titleFrame("Settings")
+        let toggle = app.buttons["appearanceToggle"]
+        let original = toggle.label
+        toggle.tap()
+        XCTAssertNotEqual(toggle.label, original)
+        XCTAssertEqual(titleFrame("Settings"), settings)
+        toggle.tap()
+        XCTAssertEqual(toggle.label, original)
+        XCTAssertEqual(titleFrame("Settings"), settings)
+
+        for (tab, title) in [("Logs", "Logs"), ("Themes", "Themes"),
+                             ("Calibrate", "Calibration"), ("Status", "Boost Gauge")] {
+            app.tabBars.buttons[tab].tap()
+            let frame = titleFrame(title)
+            XCTAssertEqual(frame.minX, settings.minX, accuracy: 1, title)
+            XCTAssertEqual(frame.minY, settings.minY, accuracy: 1, title)
+            XCTAssertEqual(frame.height, settings.height, accuracy: 1, title)
+            XCTAssertFalse(toggle.exists)
+        }
+    }
+
     func testThemesShowsFullPaletteAndApplyDoesNotOpenLayoutPicker() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-e2eSimBle", "-e2eTab", "themes"]

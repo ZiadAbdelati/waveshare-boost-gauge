@@ -6,6 +6,8 @@ import com.boostgauge.app.data.api.ApiFixtures
 import com.boostgauge.app.data.api.GaugeApi
 import com.boostgauge.app.data.settings.TransportSelection
 import com.boostgauge.app.data.settings.TransportType
+import com.boostgauge.app.data.transport.BleScanResult
+import com.boostgauge.app.data.transport.FakeBleGaugeTransport
 import com.boostgauge.app.data.transport.FakeBleTransport
 import com.boostgauge.app.data.transport.GaugeTransport
 import com.boostgauge.app.data.transport.Resp
@@ -51,6 +53,55 @@ class SettingsViewModelTest {
             selectTransport = { _, _, _ -> },
             repository = repository,
         )
+    }
+
+    @Test
+    fun rescanCorrectsSavedNameAndShowsConnectFailureUntilRecovery() = runTest(dispatcher) {
+        val address = "AA:BB:CC:DD:EE:FF"
+        val selection = MutableStateFlow(TransportSelection(TransportType.BLE, "", address, "Old name"))
+        var failPairing = true
+        val transport = FakeBleGaugeTransport(
+            connectBehavior = { if (failPairing) error("Pairing timed out") },
+            handler = { _, _, _ -> Resp(200, ApiFixtures.STATE) },
+        )
+        val api = GaugeApi { transport }
+        val repository = GaugeRepository(api, MutableStateFlow<GaugeTransport?>(transport))
+        val viewModel = SettingsViewModel(
+            api = api,
+            selection = selection,
+            selectTransport = { type, peer, name -> selection.value = TransportSelection(type, "", peer, name.orEmpty()) },
+            repository = repository,
+            scanDevices = { listOf(BleScanResult(address, "BoostGauge")) },
+        )
+        viewModel.scanForDevices()
+        runCurrent()
+        viewModel.connectSavedGauge()
+        runCurrent()
+        assertEquals("BoostGauge", selection.value.bleName)
+        assertEquals("Pairing timed out", viewModel.connectionError.value)
+        assertEquals(ConnectionStatus.Reconnecting, viewModel.connectionStatus.value)
+
+        failPairing = false
+        assertTrue(repository.refresh())
+        assertNull(viewModel.connectionError.value)
+    }
+
+    @Test
+    fun failedScanDoesNotLookLikeAnEmptySuccessfulScan() = runTest(dispatcher) {
+        val transport = FakeBleTransport()
+        val api = GaugeApi { transport }
+        val viewModel = SettingsViewModel(
+            api = api,
+            selection = MutableStateFlow(TransportSelection(TransportType.BLE, "", "")),
+            selectTransport = { _, _, _ -> },
+            repository = GaugeRepository(api, MutableStateFlow<GaugeTransport?>(null)),
+            scanDevices = { error("Bluetooth LE scanner unavailable") },
+        )
+        viewModel.scanForDevices()
+        runCurrent()
+        assertFalse(viewModel.state.value.scanCompleted)
+        assertFalse(viewModel.state.value.scanning)
+        assertEquals("Bluetooth LE scanner unavailable", viewModel.state.value.error)
     }
 
     @Test

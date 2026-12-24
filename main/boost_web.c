@@ -16,6 +16,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "boost_ota.h"
 #include "esp_ota_ops.h"
 
 #include "esp_heap_caps.h"
@@ -1336,20 +1337,15 @@ cleanup:
 
 static esp_err_t ota_post(httpd_req_t *req)
 {
-    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
-    if (part == NULL || req->content_len == 0) {
-        return send_err(req, HTTPD_400, "ota_unavailable");
-    }
-    ESP_LOGI(TAG, "OTA receiving %u bytes", (unsigned)req->content_len);
-
-    esp_ota_handle_t ota = 0;
-    esp_err_t err = esp_ota_begin(part, OTA_SIZE_UNKNOWN, &ota);
+    esp_err_t err = boost_ota_begin(req->content_len, NULL);
+    if (err == ESP_ERR_INVALID_STATE) return send_err(req, "409 Conflict", "ota_busy");
+    if (err == ESP_ERR_INVALID_SIZE) return send_err(req, HTTPD_400, "ota_unavailable");
     if (err != ESP_OK) {
         return send_err(req, HTTPD_500, "ota_begin");
     }
     char *buf = malloc(HTTP_CHUNK);
     if (buf == NULL) {
-        esp_ota_abort(ota);
+        boost_ota_abort();
         return send_err(req, HTTPD_500, "no_mem");
     }
     size_t received = 0;
@@ -1361,13 +1357,13 @@ static esp_err_t ota_post(httpd_req_t *req)
         int n = httpd_req_recv(req, buf, want);
         if (n <= 0) {
             free(buf);
-            esp_ota_abort(ota);
+            boost_ota_abort();
             return send_err(req, HTTPD_400, "ota_recv");
         }
-        err = esp_ota_write(ota, buf, (size_t)n);
+        err = boost_ota_write(buf, (size_t)n);
         if (err != ESP_OK) {
             free(buf);
-            esp_ota_abort(ota);
+            boost_ota_abort();
             return send_err(req, HTTPD_400, "ota_write");
         }
         received += (size_t)n;
@@ -1375,16 +1371,9 @@ static esp_err_t ota_post(httpd_req_t *req)
     free(buf);
     ESP_LOGI(TAG, "OTA wrote %u bytes; validating image", (unsigned)received);
 
-    err = esp_ota_end(ota);
-    if (err != ESP_OK) {
-        return send_err(req, HTTPD_400, "ota_invalid");
-    }
-    ESP_LOGI(TAG, "OTA image validated");
-
-    err = esp_ota_set_boot_partition(part);
-    if (err != ESP_OK) {
-        return send_err(req, HTTPD_500, "ota_boot");
-    }
+    err = boost_ota_finish();
+    if (err == ESP_ERR_OTA_VALIDATE_FAILED) return send_err(req, HTTPD_400, "ota_invalid");
+    if (err != ESP_OK) return send_err(req, HTTPD_500, "ota_boot");
     ESP_LOGI(TAG, "OTA boot partition selected");
     char response[96];
     snprintf(response, sizeof(response),

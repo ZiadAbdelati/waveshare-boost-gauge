@@ -77,6 +77,62 @@ final class BleRequestFramerTests: XCTestCase {
         XCTAssertTrue(parsed.isEmpty)
     }
 
+    #if DEBUG
+    func testControlQueueRecoversFromDroppedPollAndIgnoresOldTimersAndReplies() async throws {
+        struct Write {
+            let data: Data
+            let timeout: TimeInterval
+            let expire: () -> Void
+
+            func requestID(path: String) throws -> UInt32 {
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                XCTAssertEqual(object["path"] as? String, path)
+                return try XCTUnwrap(object["id"] as? UInt32)
+            }
+        }
+
+        let (writes, wire) = AsyncStream<Write>.makeStream()
+        defer { wire.finish() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { wire.finish() }
+        let transport = BleTransport { data, timeout, expire in
+            wire.yield(Write(data: data, timeout: timeout, expire: expire))
+        }
+        var iterator = writes.makeAsyncIterator()
+
+        let initial = Task { try await transport.get("themes") }
+        let initialWrite = await iterator.next()
+        let initialRequest = try XCTUnwrap(initialWrite)
+        let initialID = try initialRequest.requestID(path: "/themes")
+        transport.receiveTestControlData(responseData(id: initialID, status: 200, body: [:]))
+        let initialResult = try await initial.value
+        XCTAssertEqual(initialResult.status, 200)
+
+        var status = transport.liveStatusStream().makeAsyncIterator()
+        let pollWrite = await iterator.next()
+        let pollRequest = try XCTUnwrap(pollWrite)
+        let pollID = try pollRequest.requestID(path: "/state")
+        XCTAssertEqual(pollRequest.timeout, 3)
+        pollRequest.expire()
+        let pollResult = await status.next()
+        guard case .failure(let error) = pollResult else {
+            return XCTFail("The dropped poll must produce a failure")
+        }
+        XCTAssertEqual(error as? TransportError, .operationTimeout)
+
+        let apply = Task { try await transport.send("PUT", path: "themes/config", body: ["neonLayout": 0]) }
+        let applyWrite = await iterator.next()
+        let applyRequest = try XCTUnwrap(applyWrite)
+        let applyID = try applyRequest.requestID(path: "/themes/config")
+        XCTAssertEqual(applyRequest.timeout, 6)
+        initialRequest.expire()
+        transport.receiveTestControlData(responseData(id: pollID, status: 404, body: [:]))
+        transport.receiveTestControlData(responseData(id: applyID, status: 200, body: ["neonLayout": 0]))
+        let applyResult = try await apply.value
+        XCTAssertEqual(applyResult.status, 200)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: applyResult.body) as? [String: Int], ["neonLayout": 0])
+    }
+    #endif
+
     private func responseData(id: UInt32, status: Int, body: [String: Any]) -> Data {
         let object: [String: Any] = ["id": id, "status": status, "body": body]
         return try! JSONSerialization.data(withJSONObject: object)

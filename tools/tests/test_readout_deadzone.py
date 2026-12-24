@@ -189,6 +189,16 @@ def main() -> int:
                  "zone colour/id stay gauge-relative (no display reference)",
                  "a zone decision must not shift with the display reference")
 
+    neon_draw = function_body(gauge_c, "static void draw_neon_live(lv_event_t *e)\n{")
+    neon_update = function_body(
+        gauge_c, "static void update_neon(const boost_sample_t *sample, const boost_theme_t *theme)\n{")
+    result.check("neon_lit(neon_word_rgb(theme, psi))" in neon_draw,
+                 "Neon digits and minus share the atmosphere word's ink")
+    result.check("neon_word_rgb(theme, old_psi) != text_rgb" in neon_update
+                 and "&& !text_recolor" in neon_update
+                 and "(r.sign && text_recolor)" in neon_update,
+                 "A Neon atmosphere ink change invalidates unchanged digits and minus")
+
     vault_cells = function_body(gauge_c, "static void vault_build_cells(float psi)")
     result.check("boost_pressure_ref_display(psi, false)" in vault_cells,
                  "vault takes the display reference but still skips the fold",

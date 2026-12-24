@@ -27,6 +27,8 @@ static const char *TAG = "boost_obd";
 static SemaphoreHandle_t s_lock;          /* guards s_state */
 static TaskHandle_t s_task;
 static volatile bool s_enabled;
+static bool s_requested, s_paused;
+static SemaphoreHandle_t s_gate;
 
 static boost_obd_state_t s_state;
 static float s_last_rpm;
@@ -452,6 +454,7 @@ static void poll_task(void *arg)
 void boost_obd_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
+    s_gate = xSemaphoreCreateMutex();
     boost_obd_elm_init();
     if (xTaskCreate(poll_task, "boost_obd", 4096, NULL, 4, &s_task) != pdPASS) {
         ESP_LOGE(TAG, "poll task create failed");
@@ -459,8 +462,9 @@ void boost_obd_init(void)
     ESP_LOGI(TAG, "OBD driver idle (enabled=%d)", s_enabled ? 1 : 0);
 }
 
-void boost_obd_set_enabled(bool enabled)
+static void apply_enabled(void)
 {
+    bool enabled = s_requested && !s_paused;
     if (enabled == s_enabled) return;
     s_enabled = enabled;
     if (enabled) {
@@ -471,6 +475,25 @@ void boost_obd_set_enabled(bool enabled)
         boost_obd_ble_stop();
     }
     publish_state();
+}
+
+/* A panel toggle during OTA changes the state to restore, never the radio. */
+void boost_obd_set_enabled(bool enabled)
+{
+    if (!s_gate) return;
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    s_requested = enabled;
+    apply_enabled();
+    xSemaphoreGive(s_gate);
+}
+
+void boost_obd_pause_for_ota(bool paused)
+{
+    if (!s_gate) return;
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    s_paused = paused;
+    apply_enabled();
+    xSemaphoreGive(s_gate);
 }
 
 bool boost_obd_enabled(void) { return s_enabled; }

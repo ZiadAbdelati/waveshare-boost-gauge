@@ -18,6 +18,14 @@ The ledger table below has one row per entry: | Sequence | Symptom / finding | R
 
 | Sequence | Symptom / finding | Root cause | Fix | Guard now required |
 |---|---|---|---|---|
+| iOS reconnect retries after OTA | Owner reported that v1.1.6 reached reconnect attempt 5 after a reinstall. Relaunching reconnected to the gauge. | Source review found overlapping managers with the same restoration identifier and canceled tasks that could publish over a newer attempt. The device failure has not been reproduced. | Retire the original manager even while firmware verification retains the transport. Scan for the saved UUID after the first failed attempt. Guard task cleanup and link publication by ownership. | The iOS device build, 32 focused simulator tests and 18 quick host checks passed. AppSession tests cover canceled attempts and immediate link loss. On an iPhone, reinstall over BLE and verify the saved gauge reconnects and About confirms the running image without relaunch. |
+| v1.1.6 release (2026-12-20, hardware waiver) | Owner requested publication of BLE improvements, the iPhone reconnect fix and Neon ATMO ink. | Physical gauge testing was waived. | Built ESP32-S3, Android 18 and iOS 16. Verified the flashed partition offsets and compared reconstructed delta output with the release image. | Passed 45 package checks and 159 Android tests. The full host suite passed 19/20 on first run, with an offline WKWebView preview pixel-count failure. The isolated retry passed and the IPA preview assets matched v1.1.5 byte for byte. Record physical BLE throughput and display cadence on a fresh board run. |
+| Phone-side delta OTA (development, 2026-12-20) | A custom build can have the same version as a release. A longer Device info response exposed double application of ATT offsets. | Version strings cannot establish byte identity. NimBLE already slices the callback output. | Pin the exact running image digest, use a five-entry private cache and optional tagged download, and reconstruct independent difference blocks. Snapshot Device info at offset zero. | `python3 tools/tests/test_delta_source.py` checks hash coverage, slot bounds and fragmented reads. `python3 tools/tests/test_ble_ota.py` exercises mixed packets, wrong bases and aborts. A host replay of Swift frames from the v1.1.4 file to the v1.1.5 file delivered 261,179 payload bytes and matched all 2,683,600 reconstructed bytes in the C receiver with mocked flash and zlib. Verify real ROM inflation, boot timing and both phones on hardware before release. |
+| BLE v2 and Neon ink (development, 2026-12-20) | Owner timed an iPhone reinstall at roughly 120 s. Neon digits could change color while ATMO remained visible. | V1 serialized 328 flash windows with reception. Digits inherited ring thresholds. | Negotiate raw DEFLATE per block, grant one block of credit during writes, request 15 ms and log GAP changes. Share Neon word ink and track recoloring separately from ring invalidation. | `python3 tools/bench_ble_ota.py` on the v1.1.5 image models 1,558,540 payload bytes vs 2,683,600 with host zlib. `python3 tools/tests/test_ble_ota.py` covers both protocols using host inflate. `python3 tools/tests/test_readout_deadzone.py` guards ink and invalidation. Six 6 s simulator audits across three Neon layouts in psi and bar reported no stale pixels. Measure actual throughput, ROM decoding, abort/reconnect and physical cadence on hardware. |
+| iOS post-OTA reconnect (2026-12-20) | Owner reported a roughly two-minute BLE reinstall and a gauge reboot. The iPhone reconnected only after reopening the app. | The updater depended on a disconnect event to replace the link. Exact device cause unknown. | After the one-second reboot grace period, retire the original link at two seconds if still current and use saved-peer recovery. | Run `AppSessionTests.testFirmwareRebootWithoutDisconnectCallback` in the BoostGauge scheme. On hardware, verify automatic reconnection and a fresh version read, and capture the serial `ble_ota` rate separately from wall time. |
+| v1.1.5 companion refresh (iOS 15, Android 17, 2026-12-20) | The newer-only GitHub path prevented testing a same-version reinstall, and historical development builds can report Git-derived versions. | Local app images need independent validation and explicit confirmation. A reconnect alone cannot prove a same-version installation. | Both apps validate a bounded local file offline, compare the embedded hash separately from the transfer digest, and warn on downgrade or unknown version order. | Require a final ACK and a fresh matching version for reinstalls. Host readers accepted all 48 tagged application images and two copies, and rejected 23 malformed or incorrect inputs per platform including merged, bootloader, oversized, truncated, wrong-chip, wrong-project and bad-checksum files. Run `FirmwareUpdateTests` and `LocalFirmwareTest`. Physical BLE reinstall and rollback remain unverified. |
+| v1.1.5 release (2026-12-20, hardware waiver for this version only) | No USB gauge was present and the configured LAN address did not respond to the boot-health check within 5 s. | The physical board was unavailable. | ESP-IDF 5.5.1 produced a 2,683,600-byte application. All four partition files matched the merged image. The host suite passed 19/19 including the iOS simulator, and Android passed 149 unit tests. | No physical performance, installation or radio recovery claim. Retain v0.9.7 as the last physical baseline and run hardware gates before flashing to the car. |
+| Companion firmware updates (2026-12-20, development build, host only) | Joining the gauge AP disrupted wireless CarPlay and removed phone internet access during manual update preparation. | Only the HTTP handler owned OTA. Existing BLE Control serializes JSON requests, and Just Works pairing alone cannot establish installation intent. | Both apps verify the GitHub application image locally. The bonded companion sends binary windows after a fresh two-finger tap. HTTP and BLE share the inactive-slot writer. | Keep the 8192-byte offset ACK and radio restoration tests in `test_ble_ota.py` and `test_ota_writer.py`. Before release, measure the `ble_ota` serial rate on each platform and test cancellation, link loss, Wi-Fi/OBD restoration, rollback and running-version verification with a real gauge. CarPlay coexistence and speed remain unmeasured. |
 | iOS companion round 4: theme-specific settings moved to Themes-tab dropdowns, 5-minute logs window on both transports, landscape two-pane layouts (2026-08-26, iOS 26.3 simulator AF01E940 + host xcodebuild: 61 unit tests + 8 SimAcceptance green, Round4ScreenshotUITests portrait+landscape to /tmp/boostgauge-shots, vision QA PASS) | (1) Settings → Theme & demo still carried the three THEME-SPECIFIC toggles (Vault needle red, Vault needle tail, Big digit static bg) that `apps/PARITY.md` moved into the Themes-tab editor dropdowns; (2) the Logs graph defaulted to `limit=300` and then a background task re-fetched the FULL one-hour ring (`readLogSamples(limit: 18_000)`) — that payload times out over BLE into the 8-sample BGL1 fallback and an hour of dense sweep rendered as meaningless top/bottom bands; (3) every screen was single-column portrait-stacked, wasting the extra width in landscape. | The pre-PARITY Settings page combined global and theme flags; `LogsViewModel` was written when the app still offered a full-hour HTTP history surface (round-3 ledger), so it defaulted small then upgraded to 18,000; no orientation branching existed in the SwiftUI views (the Info.plist already declared landscape — the project had no orientation lock to lift). | (1) Removed the three toggles from `SettingsView.themeFlagsSection` and stripped `vaultNeedleRed`/`vaultNeedleTail`/`bigDigitStaticBg` from `SettingsViewModel` (published vars, `saveThemeFlags()` body, `applyThemeFlags()` decode) — the Theme & demo PUT now sends only demoMode/demoFastSweep/rotation/regionDBuf/teSync/teScanline/pixelShift(+interval) and can never clobber theme settings. The three settings already lived in the Themes editor dropdowns with their established labels (vault-tec: "Red needle"/"Counterweight tail", big-digit: "Static background"); bindings/save paths unchanged. (2) `LogsViewModel.load()` now fetches `GET /logs?limit=1500` (5 min at the 5 Hz log rate, `graphLimit`) as the PRIMARY on both paths — HTTP transport, or the derived HTTP host for BLE, or the BLE Control /logs route on the simulator — with NO 18,000 background fetch; the 8-sample BGL1 window (`readLogSamples(limit: 8)`) is a last-resort degraded error state ("BLE diagnostic window · 8 samples" + "5-minute history unavailable: …"). Copy updated: "Full history · N" → "Last 5 minutes · N samples". `SimBleTransport` now honors `?limit=` on `/logs` (no limit = the 18,000 ring; 1500 = the last 5 minutes) and `readLogSamples`/`readLog` always return the capped 8-sample window, mirroring the real Log characteristic. (3) Landscape via `@Environment(\.verticalSizeClass)`: StatusView lays the gauge card beside a TPMS/sensors/OBD2 stack in compact-vertical (landscape); ThemesView shows the circular preview in a 360 pt sidebar beside the theme List; Logs and Settings stay single-column. Same cards, colors, bezels, typography — no stretching. | Settings → Theme & demo is global/demo/debug flags ONLY (PARITY.md); theme-specific settings live exclusively in the Themes-tab editor dropdowns and the Settings save must never send them. The Logs graph fetches `/logs?limit=1500` on both transports and NEVER defaults to the 18,000 ring; the 8-sample BGL1 window is an error state only. Landscape layouts branch on `verticalSizeClass == .compact`; a capture quirk note for future sim work: rotating via `XCUIDevice.shared.orientation` makes the app lay out landscape (AX window 844×390) but the simulator framebuffer keeps the portrait buffer with the UI rotated 90°, so landscape screenshots must rotate the raw `app.windows.firstMatch.screenshot()` by 90° before review. |
 | iOS companion round 5: single-series logs graph, graph readability (psi gridlines, time ticks, crosshair, window chips), width-relative landscape layouts (2026-08-26, iOS 26.3 simulators AF01E940 16e + C27D49FE Pro Max: build green, 65 unit tests + 10/10 SimAcceptance + 2/2 mock-backed UI tests green, Round5BScreenshotUITests portrait+landscape fresh captures to /tmp/boostgauge-shots/ios-round5b-*, Gemini vision QA PASS after one FAIL iteration) | (1) On a physical iPhone the logs graph drew TWO squiggly lines at a constant vertical offset; (2) the graph had no axis labels, no time ticks, no crosshair, and no window control — just a raw stroke; (3) round-4 landscape used fixed pt widths tuned on the small 16e sim, so on the Pro Max landscape Status/Themes content cramped into the left third, and the Themes landscape sidebar painted a different background below its pane boundary (a List-vs-custom-background seam). Vision QA additionally caught: landscape captures rotated the wrong way (180° off) and the five full "HH:mm:ss" time-tick labels collided on narrow portrait plots. | (1) The chart previously reduced each display column to a per-column MIN and MAX pair and stroked BOTH extrema as separate cyan lines — on the demo fast-sweep triangle (symmetric ±12 psi) the two extrema sit ~6 psi apart, so a dense sweep rendered as two parallel squiggles at constant offset. (2) The chart was a bare `Path` stroke with no axis furniture. (3) `StatusView`'s compact HStack and `ThemesView`'s 360 pt preview sidebar were content-sized or fixed-width, so they did not span a wide landscape screen; the Themes preview pane had no grouped-background treatment, so the List's own background ended at the pane boundary. The landscape raw window capture is stored by the simulator in a portrait buffer rotated 90°, and `sips -r 90` was the wrong direction (needs 270°). | (1) `LogPressureChart.series()` now reduces each column to ONE representative value (the column's last raw sample) and the chart strokes exactly one cyan line; psi is the only series drawn (peakPsi never enters the chart). Regression tests pin it: `testLogPressureChartSeriesIsOneValuePerColumn` (never a min/max envelope pair), `testLogPressureChartSeriesPreservesFastSweepExtremes` (full raw extent, no second track), `testLogPressureChartSampleIndexMapsColumnToRawSample`. (2) Graph readability added in `LogsView`: left psi gridlines with values (`chartDomain` snaps to nice steps, always includes 0), bottom time ticks (compact "HH:mm", collision-dropped when the plot is too narrow to fit five), a tap/drag crosshair showing psi + timestamp in a cyan pill that clears on release (fixture-pinned by `-e2eCrosshair` for screenshots), window chips 1m/5m/15m → `/logs?limit=300/1500/4500` with 5m default (`LogWindow`, `graphLimit` 1500). (3) Landscape: StatusView branches on `verticalSizeClass == .compact` into two `.frame(maxWidth: .infinity)` panes; ThemesView uses a width-relative preview pane via `containerRelativeFrame` (clamped 40% / 300-420 pt) beside the theme list, with `.scrollContentBackground(.hidden)` + `Color(.systemGroupedBackground)` on the preview pane so both panes share one grouped background (no seam). Landscape captures are host-rotated by `sips -r 270`. | The logs graph renders ONE psi series per display column — never a min/max envelope or a second peakPsi track, or the fast sweep draws twin parallel lines. The graph keeps the 5-minute default (`/logs?limit=1500`, never the 18,000 ring) and its window chips must stay 1m/5m/15m → 300/1500/4500. Time-tick labels must never overlap: compact "HH:mm" plus drop labels that collide on narrow plots. Landscape layout must be width-relative (GeometryReader/containerRelativeFrame/`.frame(maxWidth:.infinity)`) on BOTH device sizes — never fixed-pt panes — and any pane beside a List must share the List's grouped background so the shade never changes partway. The simulator landscape capture is a portrait buffer rotated 90°; host rotation must be 270°. Re-run: unit suite, SimAcceptance, and the Round5B screenshot capture before committing; verify fresh screenshots with the multimodal QA agent. |
 | Android companion round 5: single-series logs graph, graph readability (psi gridlines, time ticks, crosshair, window chips) — iOS round-5 parity (2026-08-26, emulator-5554 simBle on demo fast-sweep triangle: compileDebugKotlin + testDebugUnitTest green with 56 unit tests incl. 9 new LogsChartReductionTest, assembleDebug + install green, portrait/landscape/crosshair captures to /tmp/boostgauge-shots/android-round5-logs-{portrait,landscape,crosshair}.png, Gemini vision QA PASS after one FAIL iteration on the landscape fold) | (1) The Android logs chart rendered the same two-line bug the iOS chart just fixed: it downsampled each display column to a per-column MIN/MAX pair and stroked BOTH the smoothed minima and maxima as separate cyan lines, so the demo fast-sweep triangle (symmetric ~±10-15 psi) drew as two parallel squiggles at a constant offset. (2) The chart had no psi gridlines/value labels, no time ticks, no crosshair, and no window control. (3) Round-4 Android chips were capped at {300,1500} and there was no 1m/5m/15m chip group or `/logs?limit=300/1500/4500` mapping; the graph also had no anchor-based absolute time labels. | Android `LogPressureChart` in `LogsScreen.kt` used `downsample()` returning `(mins, maxs)` per column and drew `trace(smoothMins,…)` AND `trace(smoothMaxs,…)` as two cyan `drawPath` strokes — the exact envelope pattern that renders as twin parallel lines under a dense sweep. There were no axis/gesture layers and `LogsViewModel` had no window enum or `/state` anchor for wall-clock labels. | (1) `LogPressureChart` now reduces each column to ONE representative value — the column's LAST raw sample (`chartSeries()`) — and strokes exactly one cyan path; `downsample`/`smoothEnvelope`/`smooth` deleted. Pinned by 9 new `LogsChartReductionTest` cases (one value per column, fast-sweep extremes preserved, sample-index mapping, nice-step domain, tick labels, collision-dropped axis ticks). Verified against the LIVE board fast sweep (`http://192.168.50.102/api/v1/logs?limit=1500`, raw -14.49/9.99 psi): 988 display columns, one value each, series extremes identical to raw — a single line, never an envelope. (2) Ported the iOS `LogsView.swift` furniture: horizontal psi gridlines with right-aligned value labels in the left gutter (`chartDomain` nice-step bounds, zero included), dashed zero line, bottom HH:mm time ticks collision-dropped when the plot is too narrow (46 dp min spacing), and a tap/drag crosshair (dashed cyan vertical line + dot + cyan pill "X.X psi · HH:mm:ss") that clears on release, anchored to absolute wall-clock via `repository.status` epoch/uptime/offset with a relative "-M:SS" fallback. `--ez e2eCrosshair true` fixture mirrors iOS `-e2eCrosshair` for deterministic captures. (3) `LogWindow` enum added (1m/5m/15m → 300/1500/4500, default 5m/1500) with cyan-highlighted capsule chips in the card header; source label reads the window scope. Chart geometry is density-consistent (single `plotRectPx` shared by draw and pointer mapping) so the crosshair column snap matches the drawn columns. | The logs graph renders ONE psi series per display column — never a min/max envelope or a second track, or the fast sweep draws twin parallel lines. Keep the graph's 5-minute default (`/logs?limit=1500`, never the 18,000 ring) and the chips at 1m/5m/15m → 300/1500/4500. Time-tick labels must never overlap (compact HH:mm + collision drop on narrow plots). The crosshair must clear on release and the psi gridlines/time ticks must stay legible in both orientations; Logs is a scrolling list in landscape, so captures must scroll the chart clear of the bottom nav bar (a swipe starting on the chart is consumed by the crosshair gesture, matching iOS). Re-run: Gradle compile/unit tests with `--rerun-tasks`, fresh emulator captures, and the multimodal QA agent before committing. |
@@ -1175,6 +1183,16 @@ panel: the dominant face colour goes (8,8,8) -> (0,0,0) and back. Like Night
 City's, it is read at scene build, so a toggle lands through the scene rebuild a
 `/themes/config` PUT already performs. The sim panel gained a `dynoblack on|off`
 command and a Dyno Cell control so it can be eyeballed before flashing.
+
+On 2026-12-16, a simulator comparison showed that the 60%-opacity track
+darkened from `#101818` to `#101410` over the black face. In True Black mode,
+`paint_arc_background()` now preblends the track over the normal face using
+LVGL's RGB565 blend. LVGL still antialiases the edges against the actual face.
+At zero pressure, the top and right track samples measured `#101818` in both
+modes for psi, bar, and kPa. The normal frames were byte-identical to the
+previous build and True Black still produced a `#000000` face. The panel
+regression fails against the previous build on track color. These are
+simulator results.
 
 ## 2026-10-04 — the panel was serving a pre-build sim
 
@@ -2367,3 +2385,110 @@ items (rotated-panel insets and touch at 90/180/270, cadence under rotation, the
 write, the overlay's flick classification against a real CST9217 tap) and
 `tools/check_hardware_gates.py` on the dyno-cell face in demo mode. `v0.9.7` remains the last
 hardware-verified release.
+
+## 2026-12-14 — Android BLE discovery and first pairing
+
+A head unit showed an unfamiliar name in the app's Connection page with APP BLE
+on. The old scanner accepted the gauge service UUID, then displayed Android's
+cached device name even when it disagreed with the scan response. A fresh row
+with a different name therefore matched the service UUID. A saved row can
+outlive the scan and even a failed connection attempt.
+
+Android now matches the live service UUID or the exact local name in the scan
+record and labels matches BoostGauge. Keep broad scanning because the firmware
+sends the UUID and name in separate packets. A rescan can correct the label on
+a saved address. Settings also shows the last retry error and distinguishes a
+failed scan from a successful scan with no results.
+
+After an accepted `createBond()`, an immediate `BOND_NONE` could end the wait
+before pairing had begun. The app also tried to create another bond if one was
+in progress. The receiver now registers before sampling, waits for success or
+an actual transition back to unpaired, and cleans up on timeout or cancellation.
+The encrypted subscription check and single stale-key recovery still apply.
+
+Five new pairing cases failed against the original Android source at `7361480`
+and passed with the patch, including simulated Android 10 and 13 broadcasts.
+The Android suite passed 138/138 and the host suite passed 16/16. An Android
+11 emulator accepted the test APK over the shipped APK and showed the Location
+guidance after permission denial. No physical head unit or gauge was attached.
+Verify a fresh connection on the head unit,
+then disconnect and reconnect using the saved address. Check for encrypted
+Control traffic on the gauge before attributing the field failure to this race.
+
+## 2026-12-16 — Android head-unit Themes and companion appearance
+
+The user confirmed a successful connection with the pairing patch. On the
+Themes tab, each Neon edit then started its own request, set page-wide loading
+and accepted an entire response over newer edits. The automatic status poll
+also held the same BLE slot for the transport retry ladder on a lost reply.
+The APK's preview omitted default-valued options such as Tube (0), leaving
+the renderer on Segments or a previous selection. The initial canvas size
+could survive a resize, including when an inline error changed the preview area.
+
+- Keep automatic Neon writes sparse. Coalesce edits per field behind one
+  request. Reserve time for a confirming GET within the 10 s operation limit.
+  Keep unconfirmed changes for Apply. An unchanged preset must stay out of
+  Apply because firmware reapplies all preset colors when the key is present.
+- Limit the automatic status request to 3 s. The next poll retries. Keep
+  foreground request policy and the single BLE Control slot intact.
+- Draw the expanded editor's draft using the canonical renderer. Serialize
+  zero and false explicitly in preview snapshots only. Let the CSS viewport
+  set the canvas dimensions and redraw on resize. The Android 11 image's
+  WebView 83 threw on replaceChildren(), so use textContent and appendChild().
+- Align Themes and Logs with the other titles. Leave room for the longest
+  menu labels even with Tube selected. Both companion apps store a local
+  System, Light or Dark preference above the Settings menu.
+
+Four new view-model tests failed before the state changes and passed afterward.
+Android tests passed 145/145, including a dropped status notification followed
+by a successful foreground request in about 3 s using a simulated GATT stack.
+The host suite passed 16/16. An Android 11 emulator at 1920 × 720, 280 dpi
+with simulated BLE showed the three distinct Neon layouts, a centered cyan
+Big Digit face, aligned headers and persistent dark mode. The iOS simulator
+target built successfully. Actual BLE response times on the car head unit
+and iOS appearance on a device remain unmeasured.
+
+## 2026-12-16 — iOS BLE request ownership and Neon edits
+
+A successful Control request left a timer that could fail whichever request was
+pending when it fired. Match each deadline to the original pending object.
+The debug wire in `BleRequestFramerTests` captures the actual expiration
+closure and injects notifications through the production parser. It drops a
+status response, expires the timer of a completed request and sends an old
+response during a Tube write. Only the matching reply may finish the write.
+The fake reconnect test now waits for the continuation to be installed before
+releasing it. Concurrent GETs record their requests under one lock.
+
+Background status polls get one 3 s attempt. The editor allows one 6 s BLE
+write and a 4 s readback for a lost Neon reply. These bounds start when each
+request reaches the front of the queue. Keep the latest value per field while
+a write is pending. Apply sends edited colors and unconfirmed options only.
+The firmware reapplies the palette whenever it receives a preset, even if the
+index is unchanged. An expanded editor drives the preview while the checkmark
+tracks the board. A stale load must never reverse a later selection (H4).
+
+The Mac host suite runs `test_ios_ble.py` with Xcode. It uses a disposable iOS
+simulator. Radio discovery, pairing and real gauge timing still need hardware.
+
+
+## 2026-12-23 — GitHub release build automation
+
+Release builds now stage fresh firmware, Android, and unsigned iOS artifacts in
+separate jobs. The verification job runs `python3 tools/test_suite.py` and
+`python3 tools/tests/test_version_consistency.py --release --release-dir <stage>`
+against the consolidated bundle. A release tag must agree with `version.txt`.
+The Actions bundle can be tested before publication. When the Android signing
+secret is used, CI checks that the APK carries the existing published certificate.
+Physical verification stays in the release gates.
+
+The initial Linux build resolved LVGL 9.4.0, then selected LVGL 9.6.1 as
+well when ESP-IDF resolved Kconfig-dependent components. The newer package
+replaced the 9.4.0 headers the project's GIF wrapper expects. Track the
+v1.1.6 build's component lock and use IDF Component Manager 2.5.0 on the
+hosted runner. The workflow checks for lockfile drift after the build.
+
+Android's GATT timeout test now drives the real timeout on the same dispatcher
+used by the other lifecycle tests. Its former virtual clock could expire before
+the real BLE executor assigned the test GATT, so the teardown assertion depended
+on thread scheduling. The test still checks the timeout message, disconnect
+and close calls, and down link state.

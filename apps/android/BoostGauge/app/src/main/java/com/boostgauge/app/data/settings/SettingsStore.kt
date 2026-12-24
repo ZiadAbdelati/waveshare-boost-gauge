@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.map
 private val Context.dataStore by preferencesDataStore(name = "boost_gauge_settings")
 
 enum class TransportType { HTTP, BLE }
+enum class AppearanceMode { SYSTEM, LIGHT, DARK }
 
 data class TransportSelection(
     val type: TransportType,
@@ -25,6 +26,15 @@ interface TransportSettingsStore {
 
 /** Persists the last transport and per-transport address (one transport at a time). */
 class SettingsStore(private val context: Context) : TransportSettingsStore {
+
+    val appearance: Flow<AppearanceMode> = context.dataStore.data.map { prefs ->
+        runCatching { AppearanceMode.valueOf(prefs[KEY_APPEARANCE] ?: "") }
+            .getOrDefault(AppearanceMode.SYSTEM)
+    }
+
+    suspend fun setAppearance(mode: AppearanceMode) {
+        context.dataStore.edit { prefs -> prefs[KEY_APPEARANCE] = mode.name }
+    }
 
     override val selection: Flow<TransportSelection> = context.dataStore.data.map { prefs ->
         TransportSelection(
@@ -56,5 +66,6 @@ class SettingsStore(private val context: Context) : TransportSettingsStore {
         private val KEY_HTTP_ADDRESS = stringPreferencesKey("http_address")
         private val KEY_BLE_ADDRESS = stringPreferencesKey("ble_address")
         private val KEY_BLE_NAME = stringPreferencesKey("ble_name")
+        private val KEY_APPEARANCE = stringPreferencesKey("appearance_mode")
     }
 }

@@ -46,6 +46,7 @@ void boost_obd_init(void);
 /* Runtime enable/disable. Enable starts the BLE central; disable tears the link
  * down and returns the module to idle. */
 void boost_obd_set_enabled(bool enabled);
+void boost_obd_pause_for_ota(bool paused);
 
 bool boost_obd_enabled(void);
 

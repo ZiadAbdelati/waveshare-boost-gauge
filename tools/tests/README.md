@@ -28,7 +28,7 @@ The runner invokes the four pre-existing standalone harnesses as subprocesses
 (`test_mock_api.py`, `test_ble_sim.py`, `test_map_conversion.py`,
 `test_rtc_epoch.py`) and then the ledger tests under `tools/tests/`. Exit code
 is non-zero if anything fails. `--quick` skips the tests flagged slow in the
-registry — today `test_obd_ble_lifecycle.py`, which costs ~35 s because the OBD2
+registry. On macOS with Xcode, the full suite adds `test_ios_ble.py` (slow), which runs the iOS XCTest target on a temporary simulator. Install an iOS 17+ runtime first. Run it alone with `python3 tools/test_suite.py --filter ios_ble`. The other slow test is `test_obd_ble_lifecycle.py`, which costs ~35 s because the OBD2
 driver's own 10 s post-disconnect delay is part of the behaviour it exercises.
 
 ### tools/tests/ ledger tests
@@ -37,6 +37,7 @@ driver's own 10 s post-disconnect delay is part of the behaviour it exercises.
 |---|---|
 | `test_version_consistency.py` | Version drift (2026-10-02): `version.txt` is the single release version. Source mode asserts monotonicity against the highest git tag, that nothing shadows it for ESP-IDF (`PROJECT_VER` override, `CONFIG_APP_PROJECT_VER_FROM_CONFIG`), Android `versionName`/`versionCode`, iOS `project.yml` AND every occurrence in the generated pbxproj, the mock deriving from `version.txt`, that `version.txt` is tracked (an untracked copy falls back to `git describe`), and that no superseded version literal survives in code. `--release` additionally parses the shipped `boost_gauge.bin` + merged-image `esp_app_desc`, the IPA's built `Info.plist`, the APK's `versionName`/`versionCode` via `aapt2`, and re-hashes every `SHA256SUMS` entry |
 | `test_web_api_contract.py` | Every `/api/v1` schema the apps parse (`/state` incl. tpms/obd/display, `/config` incl. `appBle`, `/themes` order Dyno Cell→Vault-Tec→Night City→Big Digit→Neon, `/tpms/config` bounds 100-400 kPa / 2000-120000 ms, `/time` + firmware `409 clock_rejected` 5-min rule, `/logs.csv` header, `/media` 409 overlap + repeat DELETE, `/ota` 0xE9 magic, `/restart`, `/network` GET/PUT/DELETE + saved-list semantics) |
+| `test_ble_ota.py`, `test_ota_writer.py` | Host C tests for BLE windows, cancellation, OTA exclusion, consent, validation and radio restoration. |
 | `test_gatt_contract.py` | Three-way consistency of `docs/bluetooth-gatt.md`, `main/boost_app_ble.c`, `tools/ble_gauge_sim`: UUIDs, 480 B/413 rule, BGL1 log format, zone tokens VAC/ATMO/BOOST/OVER, one-in-flight, `api:1` |
 | `test_theme_store_invariants.py` | `s_defaults[]` order + names; sport-cluster token absence; `demoFastSweep` persisted separately from `demoMode` (`demo_fast_sweep` vs `demo_mode`) and never reset by `boost_sim_init()`; firmware/mock/sim order agreement |
 | `test_nvs_key_inventory.py` | Every NVS key has an ESP_OK-gated restore (absent → default) and the ledger bounds: tpms low/stale, brightness 0-100, `BOOST_PXSHIFT_SEC_*` 30-3600, rotation 0/90/180/270, vignette ≤90, neon layout/preset clamp, saved-count ≤5, MAP supply and calibration schema gating, `app_ble` default off |

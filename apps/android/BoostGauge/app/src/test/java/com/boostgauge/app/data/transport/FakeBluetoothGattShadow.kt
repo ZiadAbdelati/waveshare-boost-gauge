@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothGattService
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 
 /**
  * Test-only Robolectric shadow that turns BluetoothGatt into a controllable
@@ -34,6 +35,9 @@ class FakeBluetoothGattShadow {
         var writeDescriptorCount = 0
         var failWriteDescriptor = false
         var failFirstWriteDescriptor = false
+        @Volatile var answerAfterFirstWrite = false
+        @Volatile var controlWriteCount = 0
+        var firstControlWrite = CountDownLatch(1)
 
         fun reset() {
             callback = null
@@ -44,6 +48,9 @@ class FakeBluetoothGattShadow {
             writeDescriptorCount = 0
             failWriteDescriptor = false
             failFirstWriteDescriptor = false
+            answerAfterFirstWrite = false
+            controlWriteCount = 0
+            firstControlWrite = CountDownLatch(1)
         }
     }
 
@@ -55,6 +62,21 @@ class FakeBluetoothGattShadow {
     @org.robolectric.annotation.Implementation
     protected fun close() {
         closeCount++
+    }
+
+    @org.robolectric.annotation.Implementation
+    fun writeCharacteristic(characteristic: BluetoothGattCharacteristic): Boolean {
+        if (characteristic.uuid != GaugeGatt.control) return true
+        controlWriteCount++
+        firstControlWrite.countDown()
+        callback?.onCharacteristicWrite(realGatt, characteristic, BluetoothGatt.GATT_SUCCESS)
+        if (answerAfterFirstWrite && controlWriteCount > 1) {
+            val request = characteristic.value?.toString(Charsets.UTF_8).orEmpty()
+            val id = Regex("\"id\":(\\d+)").find(request)?.groupValues?.get(1) ?: return true
+            val response = "{\"id\":$id,\"status\":200,\"body\":{}}".toByteArray()
+            callback?.onCharacteristicChanged(realGatt, characteristic, response)
+        }
+        return true
     }
 
     @org.robolectric.annotation.Implementation

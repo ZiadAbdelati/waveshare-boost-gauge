@@ -3,7 +3,6 @@ sim/build/
 !release/
 sdkconfig
 sdkconfig.old
-dependencies.lock
 managed_components/
 .vscode/
 .idea/

@@ -237,9 +237,9 @@ def find_app_desc(data: bytes, base: int = 0, window: int = 0x1000) -> dict | No
     }
 
 
-def flash_args() -> tuple[dict[str, int], str]:
+def flash_args(release_dir: pathlib.Path) -> tuple[dict[str, int], str]:
     """(name -> offset, the flash-parameter line) from release/flash_args."""
-    path = RELEASE_DIR / "flash_args"
+    path = release_dir / "flash_args"
     if not path.is_file():
         return {}, ""
     offsets: dict[str, int] = {}
@@ -492,7 +492,11 @@ def check_sources(result: Result, version: str) -> None:
                      "apps/PARITY.md names this version")
 
 
-def check_release(result: Result, version: str, ios_build: str | None) -> None:
+def check_release(result: Result, version: str, ios_build: str | None,
+                  release_dir: pathlib.Path) -> None:
+    if not release_dir.is_dir():
+        result.check(False, "release artifact directory exists", str(release_dir))
+        return
     ipa_name = f"BoostGauge-{version}-ios.ipa"
     required = [
         "boost_gauge.bin", "bootloader.bin", "partition-table.bin",
@@ -500,13 +504,13 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
         "flash.sh", "flash_args", "README.md", "SHA256SUMS",
         "BoostGauge-android-debug.apk", ipa_name, "BoostGauge-ios-app.zip",
     ]
-    missing = [n for n in required if not (RELEASE_DIR / n).is_file()]
+    missing = [n for n in required if not (release_dir / n).is_file()]
     result.check(not missing, "release/ contains every required artifact", f"missing: {missing}")
 
     # Nothing else may sit in release/. An unexpected file (a second APK, a stale
     # .bin) is a download trap, and the checksum coverage check would happily
     # hash it - so the expected set has to be exact.
-    unexpected = sorted(p.name for p in RELEASE_DIR.iterdir()
+    unexpected = sorted(p.name for p in release_dir.iterdir()
                         if p.is_file() and p.name not in set(required))
     result.check(not unexpected, "release/ contains no unexpected file",
                  f"unexpected: {unexpected}")
@@ -514,7 +518,7 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
     # 8 - ANY artifact named for another version is a download trap, not just the
     # IPA (a leftover BoostGauge-0.9.9-android.apk used to pass silently).
     superseded = []
-    for path in sorted(RELEASE_DIR.iterdir()):
+    for path in sorted(release_dir.iterdir()):
         if not path.is_file():
             continue
         found = VERSION_IN_NAME.search(path.name)
@@ -524,7 +528,7 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
                  f"found: {superseded}")
 
     # 9 - the firmware binary is the authority for "the build reflects the version"
-    app_bin = RELEASE_DIR / "boost_gauge.bin"
+    app_bin = release_dir / "boost_gauge.bin"
     if app_bin.is_file():
         desc = find_app_desc(app_bin.read_bytes())
         result.check(desc is not None and desc["version"] == version,
@@ -534,8 +538,8 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
                      "shipped app image descriptor identifies the project",
                      f"project_name={desc['project_name'] if desc else 'not found'}")
 
-    offsets, params = flash_args()
-    merged = RELEASE_DIR / "boost_gauge_merged.bin"
+    offsets, params = flash_args(release_dir)
+    merged = release_dir / "boost_gauge_merged.bin"
     if merged.is_file() and "boost_gauge.bin" in offsets:
         base = offsets["boost_gauge.bin"]
         desc = find_app_desc(merged.read_bytes(), base=base)
@@ -546,8 +550,8 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
     # 10 - BOTH iOS packages, checked as shipped bytes. The devicectl zip is a
     # documented install path, so it cannot be exempt from the version check.
     packages = {
-        "IPA": RELEASE_DIR / ipa_name,
-        "app zip": RELEASE_DIR / "BoostGauge-ios-app.zip",
+        "IPA": release_dir / ipa_name,
+        "app zip": release_dir / "BoostGauge-ios-app.zip",
     }
     plists: dict[str, dict] = {}
     for label, path in packages.items():
@@ -578,7 +582,7 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
         )
 
     # 11 - the APK, read by the Android toolchain itself
-    apk = RELEASE_DIR / "BoostGauge-android-debug.apk"
+    apk = release_dir / "BoostGauge-android-debug.apk"
     gradle_name = gradle_code = None
     if ANDROID_GRADLE.is_file():
         gradle = ANDROID_GRADLE.read_text(encoding="utf-8")
@@ -660,7 +664,7 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
                  if want is not None and offsets.get(name) != want}
         result.check(not wrong, "release/flash_args offsets match partitions.csv",
                      f"mismatched: {wrong}")
-        flash_sh = RELEASE_DIR / "flash.sh"
+        flash_sh = release_dir / "flash.sh"
         if flash_sh.is_file() and params:
             text = flash_sh.read_text(encoding="utf-8")
             result.check("boost_gauge_merged.bin" in text,
@@ -682,7 +686,7 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
                              f"flash.sh={got.group(1) if got else '?'}")
 
     # 14 - checksums must describe the bytes actually in the directory
-    sums = RELEASE_DIR / "SHA256SUMS"
+    sums = release_dir / "SHA256SUMS"
     if sums.is_file():
         entries: dict[str, str] = {}
         for line in sums.read_text(encoding="utf-8").splitlines():
@@ -693,7 +697,7 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
                 entries[parts[1].strip()] = parts[0].strip()
         absent, mismatched = [], []
         for name, digest in entries.items():
-            path = RELEASE_DIR / name
+            path = release_dir / name
             if not path.is_file():
                 absent.append(name)
                 continue
@@ -702,13 +706,13 @@ def check_release(result: Result, version: str, ios_build: str | None) -> None:
         result.check(not absent, "every SHA256SUMS entry exists on disk", f"absent: {absent}")
         result.check(not mismatched, "every SHA256SUMS digest matches the file bytes",
                      f"mismatched: {mismatched}")
-        shipped = {p.name for p in RELEASE_DIR.iterdir()
+        shipped = {p.name for p in release_dir.iterdir()
                    if p.is_file() and p.name not in {"README.md", "SHA256SUMS"}}
         uncovered = sorted(shipped - set(entries))
         result.check(not uncovered, "SHA256SUMS covers every shipped file",
                      f"uncovered: {uncovered}")
 
-    readme = RELEASE_DIR / "README.md"
+    readme = release_dir / "README.md"
     if readme.is_file():
         result.check(f"v{version}" in readme.read_text(encoding="utf-8"),
                      "release/README.md names the release version")
@@ -718,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true",
                         help="also verify the shipped release/ artifacts (release gate)")
+    parser.add_argument("--release-dir", type=pathlib.Path, default=RELEASE_DIR,
+                        help="read staged artifacts from this directory with --release")
     args = parser.parse_args(argv)
 
     if not VERSION_FILE.is_file():
@@ -737,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.release:
         print(f"=== version {version} (release artifacts) ===")
-        check_release(result, version, ios_build)
+        check_release(result, version, ios_build, args.release_dir)
 
     for note in result.notes:
         print(f"NOTE {note}")

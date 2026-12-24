@@ -5,7 +5,7 @@
 # registration wins, stranding the NimBLE include dirs. bt contributes nothing
 # to the binary when CONFIG_BT_ENABLED=n.
 if(CONFIG_BOOST_TPMS_BLE_ENABLED)
-    set(OBD_SRCS "boost_obd_ble.c" "boost_obd_elm.c" "boost_obd.c")
+    set(OBD_SRCS "boost_obd_ble.c" "boost_obd_elm.c" "boost_obd.c" "boost_ble_ota.c")
 else()
     set(OBD_SRCS "boost_obd_stub.c")
 endif()
@@ -29,6 +29,7 @@ idf_component_register(
         "boost_neon_geom.c"
         "boost_units.c"
         "boost_pressure_ref.c"
+        "boost_ota.c"
         "boost_web.c"
         "boost_media_store.c"
         "boost_network.c"
@@ -57,6 +58,7 @@ idf_component_register(
         "."
     REQUIRES
         app_update
+        mbedtls
         esp_event
         espressif__esp_lcd_co5300
         esp_driver_spi

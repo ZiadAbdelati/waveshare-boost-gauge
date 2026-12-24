@@ -1,6 +1,10 @@
 package com.boostgauge.app.ui.viewmodels
 
 import com.boostgauge.app.data.ConnectionStatus
+import com.boostgauge.app.data.api.ApiJson
+import com.boostgauge.app.ui.components.encodePreviewThemes
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import com.boostgauge.app.data.api.ApiFixtures
 import com.boostgauge.app.data.api.GaugeApi
 import com.boostgauge.app.data.transport.FakeBleTransport
@@ -446,6 +450,188 @@ class ThemesViewModelTest {
         assertEquals("""{"neonPreset":2}""", putBody)
         // The echoed payload folds back into state without dropping the value.
         assertEquals(2, viewModel.state.value.neonPreset)
+    }
+
+    @Test
+    fun stalledNeonLayoutPutsCoalesceAndKeepLatestEditorValue() = runTest(dispatcher) {
+        val firstPutGate = CompletableDeferred<Unit>()
+        val putBodies = mutableListOf<String>()
+        val firstEcho = ApiFixtures.THEMES.replace("\"neonLayout\": 0", "\"neonLayout\": 1")
+        val newestEcho = ApiFixtures.THEMES
+        val transport = object : GaugeTransport {
+            override suspend fun get(path: String): Resp = when (path) {
+                "themes" -> Resp(200, ApiFixtures.THEMES)
+                else -> Resp(404, "{}")
+            }
+
+            override suspend fun send(method: String, path: String, bodyJson: String?): Resp {
+                if (path != "themes/config") return Resp(404, "{}")
+                putBodies += bodyJson.orEmpty()
+                if (putBodies.size == 1) {
+                    firstPutGate.await()
+                    return Resp(200, firstEcho)
+                }
+                return Resp(200, newestEcho)
+            }
+        }
+        val viewModel = ThemesViewModel(GaugeApi { transport })
+        viewModel.state.first { !it.loading }
+
+        viewModel.setNeonLayout(1)
+        runCurrent()
+        assertEquals(1, putBodies.size)
+        viewModel.setNeonLayout(2)
+        viewModel.setNeonLayout(0)
+        runCurrent()
+
+        assertEquals(0, viewModel.state.value.previewPayload()?.neonLayout)
+        assertFalse("a pending BLE write must not block the editor", viewModel.state.value.loading)
+        assertEquals(1, putBodies.size)
+
+        firstPutGate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("only the newest pending layout is sent", 2, putBodies.size)
+        assertTrue(putBodies[0].contains("\"neonLayout\":1"))
+        assertTrue(putBodies[1].contains("\"neonLayout\":0"))
+        assertEquals(0, viewModel.state.value.neonLayout)
+        assertFalse(viewModel.state.value.loading)
+    }
+
+    @Test
+    fun applyingNeonColorDoesNotSendUnchangedPreset() = runTest(dispatcher) {
+        var putBody = ""
+        val transport = FakeBleTransport { method, path, body ->
+            when (path) {
+                "themes" -> Resp(200, ApiFixtures.THEMES)
+                "themes/config" -> {
+                    assertEquals("PUT", method)
+                    putBody = body.orEmpty()
+                    Resp(200, ApiFixtures.THEMES)
+                }
+                else -> Resp(404, "{}")
+            }
+        }
+        val viewModel = ThemesViewModel(GaugeApi { transport })
+        viewModel.state.first { !it.loading }
+
+        viewModel.setColor("neon", "boost", "#00FF66")
+        viewModel.saveOptions("neon")
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(putBody.contains("\"colors\""))
+        assertTrue(putBody.contains("\"boost\":\"#00FF66\""))
+        assertFalse("unchanged preset can reset the customized colors", putBody.contains("\"neonPreset\""))
+    }
+
+    @Test
+    fun lostLayoutEchoReconcilesDesiredValueWithoutRetryingPut() = runTest(dispatcher) {
+        var putCount = 0
+        var boardLayout = 0
+        fun payload(layout: Int) = ApiFixtures.THEMES.replace("\"neonLayout\": 0", "\"neonLayout\": $layout")
+        val transport = object : GaugeTransport {
+            override suspend fun get(path: String): Resp = when (path) {
+                "themes" -> Resp(200, payload(boardLayout))
+                else -> Resp(404, "{}")
+            }
+
+            override suspend fun send(method: String, path: String, bodyJson: String?): Resp {
+                if (path == "themes/config") {
+                    putCount++
+                    boardLayout = 2
+                    throw TransportException("response lost")
+                }
+                return Resp(404, "{}")
+            }
+        }
+        val viewModel = ThemesViewModel(GaugeApi { transport })
+        viewModel.state.first { !it.loading }
+
+        viewModel.setNeonLayout(2)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(1, putCount)
+        assertEquals(2, viewModel.state.value.neonLayout)
+        assertNull(viewModel.state.value.error)
+        assertFalse(viewModel.state.value.loading)
+    }
+
+    @Test
+    fun activeThemeResyncRefreshesNeonLayoutEditorValue() = runTest(dispatcher) {
+        var boardLayout = 0
+        fun payload(layout: Int) = ApiFixtures.THEMES.replace("\"neonLayout\": 0", "\"neonLayout\": $layout")
+        val transport = object : GaugeTransport {
+            override suspend fun get(path: String): Resp = when (path) {
+                "themes" -> Resp(200, payload(boardLayout))
+                else -> Resp(404, "{}")
+            }
+
+            override suspend fun send(method: String, path: String, bodyJson: String?): Resp = Resp(404, "{}")
+        }
+        val viewModel = ThemesViewModel(GaugeApi { transport })
+        viewModel.state.first { !it.loading }
+        assertEquals(0, viewModel.state.value.neonLayout)
+
+        boardLayout = 2
+        viewModel.resyncActiveTheme()
+        runCurrent()
+
+        assertEquals(2, viewModel.state.value.neonLayout)
+    }
+
+    @Test
+    fun previewIncludesTubeAndDisabledOptionsDuringEdits() = runTest(dispatcher) {
+        val old = ApiFixtures.THEMES.replace("\"neonLayout\": 0", "\"neonLayout\": 2")
+        val viewModel = ThemesViewModel(GaugeApi { FakeBleTransport { _, _, _ -> Resp(200, old) } })
+        viewModel.state.first { !it.loading }
+        viewModel.setNeonLayout(0)
+        viewModel.setNeonMarqueeSpin(false)
+        viewModel.updateBigDigitStaticBg(false)
+        viewModel.setColor("neon", "boost", "#112233")
+        val state = viewModel.state.value
+        assertEquals(2, state.payload?.neonLayout)
+        val snapshot = encodePreviewThemes(requireNotNull(state.previewPayload()))
+        val json = ApiJson.json.parseToJsonElement(snapshot).jsonObject
+        assertEquals("0", json.getValue("neonLayout").jsonPrimitive.content)
+        assertEquals("false", json.getValue("neonMarqueeSpin").jsonPrimitive.content)
+        assertEquals("false", json.getValue("bigDigitStaticBg").jsonPrimitive.content)
+        assertEquals("#112233", state.previewTheme(state.themes.first { it.id == "neon" }).colors.boost)
+        testScheduler.advanceUntilIdle()
+    }
+
+    @Test
+    fun unconfirmedLayoutRemainsEditableAndApplyRetriesOnlyThatField() = runTest(dispatcher) {
+        var offline = false
+        val bodies = mutableListOf<String>()
+        val transport = object : GaugeTransport {
+            override suspend fun get(path: String): Resp {
+                if (offline) delay(100_000L)
+                return if (path == "themes") Resp(200, ApiFixtures.THEMES) else Resp(404, "{}")
+            }
+            override suspend fun send(method: String, path: String, bodyJson: String?): Resp {
+                bodies += requireNotNull(bodyJson)
+                if (offline) delay(100_000L)
+                return Resp(200, ApiFixtures.THEMES.replace("\"neonLayout\": 0", "\"neonLayout\": 2"))
+            }
+        }
+        val vm = ThemesViewModel(GaugeApi { transport })
+        vm.state.first { !it.loading }
+        offline = true
+        vm.setNeonLayout(2)
+        runCurrent()
+        assertTrue(vm.state.value.syncingNeon)
+        assertFalse(vm.state.value.loading)
+        advanceTimeBy(ThemesViewModel.THEME_OP_TIMEOUT_MS + 1)
+        assertFalse(vm.state.value.syncingNeon)
+        assertTrue(vm.state.value.error.orEmpty().contains("Apply"))
+        assertEquals(2, vm.state.value.previewPayload()?.neonLayout)
+        offline = false
+        vm.saveOptions("neon")
+        testScheduler.advanceUntilIdle()
+        assertNull(vm.state.value.error)
+        assertEquals(2, bodies.size)
+        assertTrue(bodies.last().contains("\"neonLayout\":2"))
+        assertFalse(bodies.last().contains("neonPreset"))
     }
 
     @Test

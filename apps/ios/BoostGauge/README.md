@@ -42,6 +42,15 @@ xcodebuild test \
   -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO
 ```
 
+## BLE simulation
+
+From the repository root run `python3 tools/test_suite.py --filter ios_ble` on a Mac with Xcode 26 and an installed iOS 17+ simulator runtime. This also runs in the full host suite. The runner creates and deletes its own simulator and build directory.
+
+- The DEBUG wire in `BleRequestFramerTests` sends data through the production Control queue, request framing and notification parser. The test can expire an earlier timer and inject a late reply while another request is pending.
+- `ConnectionMonitorTests.swift` uses a fake link to exercise saved-peer reconnect and link loss. `ViewModelTests` holds theme replies while the editor changes.
+- Launch the Debug app with `-e2eSimBle` for interactive testing with the in-process gauge. This bypasses CoreBluetooth and the Control queue.
+- For over-the-air testing use [ble_gauge_sim](../../../tools/ble_gauge_sim/README.md) on a Mac with a physical phone. Confirm pairing, radio timing and board reboot recovery on a real gauge.
+
 ## E2E against the repo mock server
 
 ```sh
@@ -118,3 +127,27 @@ psi,peakPsi,zone,demo`.
   logs; `LogSample` accepts both `tMs` (firmware) and `ts` (older mock) keys.
 - Settings writes are explicit "Save" actions per section rather than the web
   dashboard's debounced auto-save.
+
+## Bluetooth firmware updates
+
+Opening Settings → About checks the latest stable GitHub release. You can
+pre-download the image without a gauge and keep the app open until you connect.
+Use **Check for updates** to refresh. When connected by Bluetooth, for a newer
+compatible version it downloads `boost_gauge.bin` and `SHA256SUMS`, checks the
+digest, project and version, then offers **Install via Bluetooth**. Older gauges
+need one Wi-Fi firmware update first.
+
+To install a local image, open **Settings → About → Choose firmware file…**.
+Choose a trusted Boost Gauge application `.bin`. Files already on the phone work
+offline. Review the version and size before confirming. Selecting the same
+version allows a reinstall. Older versions may require Wi-Fi for future updates.
+**Clear firmware file** returns to the GitHub release.
+
+Park and keep the gauge powered. After confirming on the phone, wait for the
+prompt and briefly tap the gauge with two fingers within 15 seconds. Keep the
+app open. Progress reflects acknowledged bytes. You can cancel before final
+validation. A dropped transfer restarts from the beginning when retried. The
+app checks the installed version after the gauge reconnects.
+
+The sun or moon in the Settings toolbar switches the app between light and
+dark. It follows the system until you first select a mode.
